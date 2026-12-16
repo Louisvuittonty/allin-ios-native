@@ -210,7 +210,7 @@ final class GatewayStore: ObservableObject {
                   }
               }) else { throw BackupError.malformed }
         guard state.usage.allSatisfy({ record in
-                  (0...Int32.max).contains(record.inputTokens) && (0...Int32.max).contains(record.outputTokens) &&
+                  (0...Int(Int32.max)).contains(record.inputTokens) && (0...Int(Int32.max)).contains(record.outputTokens) &&
                   (0...86_400_000).contains(record.durationMs) && (100...599).contains(record.statusCode) &&
                   record.model.utf8.count <= 512 && record.provider.utf8.count <= 512 && record.note.utf8.count <= 4096
               }),
