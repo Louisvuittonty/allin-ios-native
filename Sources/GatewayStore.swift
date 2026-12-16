@@ -81,6 +81,7 @@ final class GatewayStore: ObservableObject {
         return models
     }
     var totalRequests: Int { state.usage.count }
+    var totalTokens: Int { state.usage.reduce(0) { $0 + $1.inputTokens + $1.outputTokens } }
     var totalRequests24h: Int { state.usage.filter { $0.time >= Date().addingTimeInterval(-86_400) }.count }
     var totalTokens24h: Int {
         state.usage.filter { $0.time >= Date().addingTimeInterval(-86_400) }

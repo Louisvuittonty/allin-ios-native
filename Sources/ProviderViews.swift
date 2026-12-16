@@ -261,9 +261,9 @@ struct ProviderEditorView: View {
         do {
             saved.defaultHeaders = try parsedDefaultHeaders()
         } catch let failure as GatewayFailure {
-            error = failure.message; return
+            self.error = failure.message; return
         } catch {
-            error = "自定义请求头 JSON 无效，未保存。"; return
+            self.error = "自定义请求头 JSON 无效，未保存。"; return
         }
         if !isNew {
             guard let current = store.state.providers.first(where: { $0.id == provider.id }) else {
