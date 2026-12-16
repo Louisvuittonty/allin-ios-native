@@ -17,7 +17,7 @@ final class GatewayStore: ObservableObject {
     init() {
         try? FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
         let restoreRecovered = Self.recoverInterruptedRestore()
-        let loadedState: PersistentState
+        var loadedState: PersistentState
         if FileManager.default.fileExists(atPath: LocalPaths.state.path) {
             do {
                 let data = try Data(contentsOf: LocalPaths.state)
@@ -33,13 +33,13 @@ final class GatewayStore: ObservableObject {
         } else {
             loadedState = PersistentState()
         }
-        state = loadedState
         if !restoreRecovered {
             restoreRecoveryBlocked = true
             persistenceBlocked = true
-            state.gateway.enabled = false
+            loadedState.gateway.enabled = false
             lastServerError = "检测到备份恢复中断，无法确认凭据/配置事务；网关已保持停止，请勿继续导入或启动。保留恢复日志与文件供修复。"
         }
+        state = loadedState
         let loadedKey: String
         do {
             if let key = try SecretStore.shared.readRequired("gateway-key"), !key.isEmpty {
