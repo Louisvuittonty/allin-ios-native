@@ -161,7 +161,8 @@ struct ProtocolBridge {
             }
             try keys(message, ["role", "content"])
             answer = try textOutput(message["content"])
-            switch choice["finish_reason"] as? String ?? "stop" {
+            guard let reason = choice["finish_reason"] as? String else { throw GatewayFailure(502, "missing chat completion reason") }
+            switch reason {
             case "length": finish = "max_tokens"
             case "stop": finish = "end_turn"
             default: throw GatewayFailure(502, "chat response finish reason is unsupported")

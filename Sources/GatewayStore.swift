@@ -13,26 +13,34 @@ final class GatewayStore: ObservableObject {
 
     init() {
         try? FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
+        let loadedState: PersistentState
         if FileManager.default.fileExists(atPath: LocalPaths.state.path) {
             do {
                 let data = try Data(contentsOf: LocalPaths.state)
-                state = try JSONDecoder.allIn.decode(PersistentState.self, from: data)
+                loadedState = try JSONDecoder.allIn.decode(PersistentState.self, from: data)
             } catch {
-                state = PersistentState()
-                state.gateway.enabled = false
+                var safe = PersistentState()
+                safe.gateway.enabled = false
+                loadedState = safe
                 persistenceBlocked = true
                 lastServerError = "配置读取失败，已保留原文件且禁止覆盖；请先恢复备份。"
             }
         } else {
-            state = PersistentState()
+            loadedState = PersistentState()
         }
+        state = loadedState
+        let loadedKey: String
         if let key = SecretStore.shared.read("gateway-key"), !key.isEmpty {
-            gatewayKey = key
+            loadedKey = key
         } else {
-            gatewayKey = Self.makeKey()
-            SecretStore.shared.write(gatewayKey, for: "gateway-key")
+            loadedKey = Self.makeKey()
+            if !SecretStore.shared.write(loadedKey, for: "gateway-key") {
+                lastServerError = "钥匙串初始化失败；网关不可安全启动。"
+                persistenceBlocked = true
+            }
         }
-        if state.gateway.enabled { start() }
+        gatewayKey = loadedKey
+        if state.gateway.enabled && !persistenceBlocked { start() }
     }
 
     var enabledProviderCount: Int { state.providers.filter { $0.enabled && $0.accounts.contains(where: \.enabled) }.count }
