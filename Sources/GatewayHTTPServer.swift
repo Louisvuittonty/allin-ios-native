@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 struct GatewayRuntimeConfig {
-    let state: PersistentState
+    var state: PersistentState
     let gatewayKey: String
     let secrets: [String: String]
 }
@@ -466,11 +466,16 @@ struct GatewayOutboundPolicy {
               let scheme = components.scheme?.lowercased(), let host = components.host?.lowercased(),
               components.user == nil, components.password == nil, components.query == nil,
               components.fragment == nil, !host.isEmpty else { throw GatewayFailure(422, "invalid provider endpoint") }
-        let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host) || host.hasPrefix("127.")
+        let normalizedHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let local = normalizedHost == "localhost" || normalizedHost == "::1" ||
+            (IPv4Address(normalizedHost) != nil && normalizedHost.hasPrefix("127."))
+        guard !secret.isEmpty, secret.utf8.count <= 16_384, secret.utf8.allSatisfy({ (33...126).contains($0) }) else {
+            throw GatewayFailure(422, "invalid upstream credential format")
+        }
         guard scheme == "https" || (scheme == "http" && local) else {
             throw GatewayFailure(422, "provider endpoint must use HTTPS; HTTP is allowed only on loopback")
         }
-        guard components.port != Int(ownPort) else { throw GatewayFailure(422, "provider endpoint loops back to this gateway port") }
+        guard (components.port ?? (scheme == "https" ? 443 : 80)) != Int(ownPort) else { throw GatewayFailure(422, "provider endpoint loops back to this gateway port") }
         let parts = components.path.split(separator: "/").map(String.init)
         guard !parts.contains(where: { $0 == "." || $0 == ".." }),
               !components.path.contains("%2f") && !components.path.contains("%2F") else {

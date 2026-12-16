@@ -8,12 +8,21 @@ final class GatewayStore: ObservableObject {
     @Published private(set) var lastServerError: String?
     @Published var gatewayKey: String
     private var server: GatewayHTTPServer?
+    private var listenerGeneration = UUID()
+    private var persistenceBlocked = false
 
     init() {
         try? FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
-        if let data = try? Data(contentsOf: LocalPaths.state),
-           let restored = try? JSONDecoder.allIn.decode(PersistentState.self, from: data) {
-            state = restored
+        if FileManager.default.fileExists(atPath: LocalPaths.state.path) {
+            do {
+                let data = try Data(contentsOf: LocalPaths.state)
+                state = try JSONDecoder.allIn.decode(PersistentState.self, from: data)
+            } catch {
+                state = PersistentState()
+                state.gateway.enabled = false
+                persistenceBlocked = true
+                lastServerError = "配置读取失败，已保留原文件且禁止覆盖；请先恢复备份。"
+            }
         } else {
             state = PersistentState()
         }
@@ -46,7 +55,9 @@ final class GatewayStore: ObservableObject {
     }
 
     func start() {
-        guard server == nil else { return }
+        guard server == nil, !persistenceBlocked else { return }
+        let generation = UUID()
+        listenerGeneration = generation
         do {
             let port = UInt16(max(1024, min(65535, state.gateway.port)))
             let instance = try GatewayHTTPServer(port: port,
@@ -56,14 +67,26 @@ final class GatewayStore: ObservableObject {
                 },
                 usage: { [weak self] record in await self?.recordUsage(record) },
                 status: { [weak self] running, error in
-                    Task { @MainActor in self?.isRunning = running; self?.lastServerError = error }
+                    Task { @MainActor in
+                        guard let self, self.listenerGeneration == generation else { return }
+                        self.isRunning = running
+                        self.lastServerError = error
+                        if running {
+                            self.state.gateway.enabled = true
+                            self.persist()
+                        } else if error != nil {
+                            self.server = nil
+                            self.state.gateway.enabled = false
+                            self.persist()
+                        }
+                    }
                 })
             try instance.start()
             server = instance
             state.gateway.enabled = true
-            isRunning = true
+            isRunning = false
             lastServerError = nil
-            appendLog("网关已启动，监听端口 \(port)")
+            appendLog("正在启动网关监听，端口 \(port)")
             persist()
         } catch {
             lastServerError = error.localizedDescription
@@ -73,6 +96,7 @@ final class GatewayStore: ObservableObject {
     }
 
     func stop() {
+        listenerGeneration = UUID()
         server?.stop(); server = nil
         state.gateway.enabled = false
         isRunning = false
@@ -154,8 +178,12 @@ final class GatewayStore: ObservableObject {
     }
 
     func rotateGatewayKey() {
-        gatewayKey = Self.makeKey()
-        SecretStore.shared.write(gatewayKey, for: "gateway-key")
+        let replacement = Self.makeKey()
+        guard SecretStore.shared.write(replacement, for: "gateway-key") else {
+            lastServerError = "钥匙串保存失败，旧密钥未更改。"
+            return
+        }
+        gatewayKey = replacement
         appendLog("网关口令已重新生成")
     }
 
@@ -176,6 +204,10 @@ final class GatewayStore: ObservableObject {
     }
 
     private func persist() {
+        guard !persistenceBlocked else {
+            lastServerError = "配置损坏状态下已禁止写入，以免覆盖可恢复数据。"
+            return
+        }
         do {
             let data = try JSONEncoder.allIn.encode(state)
             try data.write(to: LocalPaths.state, options: .atomic)

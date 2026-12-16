@@ -47,6 +47,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.louisvuittonty.allin-native.tests
         GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AllIn.app/AllIn"
+        BUNDLE_LOADER: "$(TEST_HOST)"
 schemes:
   AllInIOS:
     build:

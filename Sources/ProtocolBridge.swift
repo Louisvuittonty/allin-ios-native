@@ -198,7 +198,7 @@ struct ProtocolBridge {
         switch to {
         case .chat:
             converted = ["id": identifier, "object": "chat.completion", "created": 0, "model": model,
-                         "choices": [["index": 0, "message": ["role": "assistant", "content": answer], "finish_reason": finish == "end_turn" ? "stop" : finish]],
+                         "choices": [["index": 0, "message": ["role": "assistant", "content": answer], "finish_reason": finish == "max_tokens" ? "length" : "stop"]],
                          "usage": ["prompt_tokens": tokenUsage["input_tokens"] ?? 0,
                                    "completion_tokens": tokenUsage["output_tokens"] ?? 0,
                                    "total_tokens": ((tokenUsage["input_tokens"] as? Int) ?? 0) + ((tokenUsage["output_tokens"] as? Int) ?? 0)]]

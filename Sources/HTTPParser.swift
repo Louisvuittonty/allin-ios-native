@@ -71,7 +71,7 @@ struct HTTPParser {
         let parts = first.components(separatedBy: " ")
         guard parts.count == 3, parts[2] == "HTTP/1.1", !parts[0].isEmpty,
               parts[0].utf8.allSatisfy({ (65...90).contains($0) }),
-              parts[1].hasPrefix("/"), !parts[1].hasPrefix("//"),
+              parts[1].hasPrefix("/"), !parts[1].hasPrefix("//"), parts[1].utf8.allSatisfy({ (33...126).contains($0) }),
               !parts[1].contains(where: { "?#%\\".contains($0) }),
               !parts[1].components(separatedBy: "/").contains(where: { $0 == "." || $0 == ".." }) else {
             throw GatewayFailure(400, "invalid request line")
