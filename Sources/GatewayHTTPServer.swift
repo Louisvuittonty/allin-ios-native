@@ -94,6 +94,9 @@ final class GatewayConnection {
     }
     private func run() async {
         let writer = GatewayResponseWriter(connection: connection)
+        var monitor: Task<Void, Never>?
+        // Keep the socket alive until any generated error response has been sent as well.
+        defer { monitor?.cancel() }
         do {
             guard let config = await configuration() else { throw GatewayFailure(503, "gateway unavailable") }
             try Task.checkCancellation()
@@ -110,15 +113,14 @@ final class GatewayConnection {
             await withCheckedContinuation { continuation in
                 queue.async { self.armDeadline(seconds); continuation.resume() }
             }
-            // FIN, RST, or further upload bytes aborts the in-flight upstream task. Half-closed
-            // request sockets are deliberately unsupported; normal HTTP SDKs do not half-close.
-            let monitor = Task {
+            // HTTP clients may half-close their upload side after sending the request. Treat FIN
+            // as a valid request boundary; only extra bytes or a hard transport error abort work.
+            monitor = Task {
                 do {
-                    let (extra, ended) = try await self.receive()
-                    if ended || !extra.isEmpty { self.queue.async { self.cancel() } }
+                    let (extra, _) = try await self.receive()
+                    if !extra.isEmpty { self.queue.async { self.cancel() } }
                 } catch { self.queue.async { self.cancel() } }
             }
-            defer { monitor.cancel() }
             try await router.handle(request, config: config, port: port, writer: writer, record: usage)
         } catch {
             if !writer.started && !Task.isCancelled {
