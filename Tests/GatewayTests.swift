@@ -100,6 +100,14 @@ final class GatewayTests: XCTestCase {
         provider.endpoint = "http://127.0.0.1:4000/v1"
         provider.defaultHeaders = ["Cookie": "session=fixture"]
         XCTAssertThrowsError(try GatewayOutboundPolicy.request(provider: provider, secret: "fixture-upstream", protocolKind: .chat, body: Data(), streaming: false, incomingHeaders: [:], ownPort: 3425, timeout: 10))
+        provider.defaultHeaders = ["X-Title": "fixture app"]
+        let custom = try GatewayOutboundPolicy.request(provider: provider, secret: "fixture-upstream", protocolKind: .chat, body: Data(), streaming: false,
+            incomingHeaders: [:], ownPort: 3425, timeout: 10)
+        XCTAssertEqual(custom.value(forHTTPHeaderField: "X-Title"), "fixture app")
+        XCTAssertEqual(custom.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-upstream")
+        for forbidden in ["Authorization", "X-API-Key", "anthropic-version", "anthropic-beta", "Cookie", "Host", "Accept", "Connection"] {
+            XCTAssertThrowsError(try GatewayOutboundPolicy.validateDefaultHeaders([forbidden: "attacker-controlled"]))
+        }
         provider.defaultHeaders = [:]
         let request = try GatewayOutboundPolicy.request(provider: provider, secret: "fixture-upstream", protocolKind: .chat, body: Data(), streaming: false,
             incomingHeaders: ["authorization": "Bearer gateway-secret", "cookie": "session=client"], ownPort: 3425, timeout: 10)
@@ -134,7 +142,11 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(management.1, 404)
         let models = try await call(port, "/v1/models")
         XCTAssertEqual(models.1, 200)
-        XCTAssertTrue(String(decoding: models.0, as: UTF8.self).contains("p/m"))
+        let catalog = try XCTUnwrap(try JSONSerialization.jsonObject(with: models.0) as? [String: Any],
+                                    "models response must be valid JSON: \(String(decoding: models.0, as: UTF8.self))")
+        XCTAssertEqual(catalog["object"] as? String, "list")
+        let entries = try XCTUnwrap(catalog["data"] as? [[String: Any]], "catalog data array missing")
+        XCTAssertEqual(entries.compactMap { $0["id"] as? String }, ["p/m"], "only the usable model should be exposed")
         let denied = try await call(port, "/v1/chat/completions", body: ["model": "p/not-allowed", "messages": []])
         XCTAssertEqual(denied.1, 404)
         XCTAssertEqual(upstream.requestCount, 0)
@@ -189,7 +201,7 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(upstream.requests.first?.headers["authorization"], "Bearer fixture-upstream")
     }
     func testLoopbackDisconnectCancelsUpstreamAndConcurrencyIsLimited() async throws {
-        let upstream = try LoopbackUpstream(mode: .stream); try await upstream.start(); defer { upstream.stop() }
+        let upstream = try LoopbackUpstream(mode: .stream, holdStreamOpen: true); try await upstream.start(); defer { upstream.stop() }
         var state = makeConfig([makeProvider("p", port: upstream.port)]).state
         state.gateway.maxConcurrentRequests = 1
         let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: ["p-secret": "fixture-upstream"])
@@ -208,6 +220,10 @@ final class GatewayTests: XCTestCase {
         let limited = try await call(port, "/v1/chat/completions", body: ["model": "p/m", "messages": []])
         XCTAssertEqual(limited.1, 429)
         consumer.cancel(); session.invalidateAndCancel()
+        // Keep the upstream socket open until the gateway tries to deliver another event. This
+        // makes downstream write failure (and upstream cancellation) observable without treating
+        // a legal request-side half-close as a client disconnect.
+        upstream.releaseStream()
         await fulfillment(of: [disconnected], timeout: 3)
         XCTAssertEqual(upstream.requestCount, 1)
     }
@@ -286,6 +302,7 @@ final class LoopbackUpstream {
     static let lastEvents = Data("data: {\"text\":\"你🙂\"}\n\ndata: [DONE]\n\n".utf8)
     private let listener: NWListener
     private let mode: Mode
+    private let holdStreamOpen: Bool
     private let queue = DispatchQueue(label: "gateway.test.upstream")
     private let lock = NSLock()
     private var captured: [IncomingRequest] = []
@@ -302,8 +319,8 @@ final class LoopbackUpstream {
         get { lock.lock(); defer { lock.unlock() }; return disconnectHandler }
         set { lock.lock(); disconnectHandler = newValue; lock.unlock() }
     }
-    init(mode: Mode) throws {
-        self.mode = mode
+    init(mode: Mode, holdStreamOpen: Bool = false) throws {
+        self.mode = mode; self.holdStreamOpen = holdStreamOpen
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -328,12 +345,15 @@ final class LoopbackUpstream {
     }
     func releaseStream() {
         lock.lock(); released = true; let current = streams; lock.unlock()
+        let shouldClose = !holdStreamOpen
         for connection in current {
             // Deliberately fragment a multibyte UTF-8 SSE event across network writes.
             let data = Self.lastEvents
             let split = data.count / 2
             connection.send(content: data.subdata(in: 0..<split), completion: .contentProcessed { _ in
-                connection.send(content: data.subdata(in: split..<data.count), completion: .contentProcessed { _ in connection.cancel() })
+                connection.send(content: data.subdata(in: split..<data.count), completion: .contentProcessed { [shouldClose] _ in
+                    if shouldClose { connection.cancel() }
+                })
             })
         }
     }

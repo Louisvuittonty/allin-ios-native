@@ -42,7 +42,15 @@ final class GatewayTransport: NSObject, URLSessionDataDelegate {
                 config.timeoutIntervalForResource = request.timeoutInterval
                 let queue = OperationQueue(); queue.name = "allin.gateway.upstream"; queue.maxConcurrentOperationCount = 1
                 let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
-                let dataTask = urlSession.dataTask(with: request)
+                // A one-shot body stream cannot be silently recreated for an authentication
+                // retry or connection retry after an unknown POST outcome.
+                var oneShot = request
+                if let body = request.httpBody {
+                    oneShot.httpBody = nil
+                    oneShot.httpBodyStream = InputStream(data: body)
+                    oneShot.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+                }
+                let dataTask = urlSession.dataTask(with: oneShot)
                 session = urlSession; task = dataTask
                 lock.unlock(); dataTask.resume()
             }
@@ -75,6 +83,10 @@ final class GatewayTransport: NSObject, URLSessionDataDelegate {
     }
 
     func cancel() { terminate(CancellationError(), cancelTask: true) }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, needNewBodyStream completionHandler: @escaping (InputStream?) -> Void) {
+        completionHandler(nil) // Never replay an inference upload.
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,

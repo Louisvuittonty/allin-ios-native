@@ -77,11 +77,21 @@ struct PrivacySession {
     private static func patterns(_ settings: PrivacySettings) throws -> [NSRegularExpression] {
         var expressions: [String] = []
         if settings.maskKeys {
-            expressions += [#"\bsk-[A-Za-z0-9_\-]{12,}\b"#, #"\bBearer\s+[A-Za-z0-9._~+\-/=]{16,}"#, #"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"#]
+            expressions.append(#"(?<![A-Za-z0-9])(sk-[A-Za-z0-9][A-Za-z0-9_-]{19,}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{30,}|xox[baprs]-[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}|Bearer\s+[A-Za-z0-9_.-]{24,})(?![A-Za-z0-9])"#)
+            expressions.append(#"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"#)
         }
-        if settings.maskEmails { expressions.append(#"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}"#) }
-        if settings.maskPhones { expressions.append(#"(?<!\d)1[3-9]\d{9}(?!\d)"#) }
+        if settings.maskEmails { expressions.append(#"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}(?![A-Za-z0-9-])"#) }
+        if settings.maskPhones { expressions.append(#"(?<!\d)(?:\+?\d{1,3}[- ]?)?1[3-9]\d{9}(?!\d)"#) }
+        if settings.maskNationalIDs {
+            expressions.append(#"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\dXx])"#)
+        }
+        if settings.maskBankCards { expressions.append(#"(?<!\d)\d{16,19}(?!\d)"#) }
+        if settings.maskLandlines { expressions.append(#"(?<!\d)0\d{2,3}[- ]?\d{7,8}(?!\d)"#) }
         expressions += settings.customPatterns.filter { !$0.isEmpty }
+        guard settings.customPatterns.count <= 32,
+              settings.customPatterns.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 512 }) else {
+            throw GatewayFailure(422, "privacy custom rule count or length exceeds the limit")
+        }
         return try expressions.map { try NSRegularExpression(pattern: $0, options: .caseInsensitive) }
     }
 }

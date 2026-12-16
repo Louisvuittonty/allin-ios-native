@@ -43,13 +43,200 @@ final class GatewayStore: ObservableObject {
         if state.gateway.enabled && !persistenceBlocked { start() }
     }
 
-    var enabledProviderCount: Int { state.providers.filter { $0.enabled && $0.accounts.contains(where: \.enabled) }.count }
-    var modelCount: Int { state.providers.filter(\.enabled).flatMap(\.models).count }
+    var enabledProviderCount: Int {
+        state.providers.filter { item in
+            item.enabled && item.accounts.contains(where: { account in
+                account.enabled && !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+            })
+        }.count
+    }
+    var modelCount: Int { publicModelCatalog.count }
+    var publicModelCatalog: [(id: String, name: String, owner: String)] {
+        func usableProvider(_ id: String) -> Provider? {
+            state.providers.first(where: { item in
+                item.id == id && item.enabled && item.accounts.contains(where: { account in
+                    account.enabled && !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+                })
+            })
+        }
+        var models: [(id: String, name: String, owner: String)] = []
+        for item in state.providers where item.enabled && usableProvider(item.id) != nil {
+            for name in Set(item.models).sorted() where !name.isEmpty {
+                models.append(("\(item.id)/\(name)", name, item.name))
+            }
+        }
+        for group in state.groups where group.enabled {
+            let members = group.members.filter { member in
+                guard member.enabled, let target = usableProvider(member.providerID) else { return false }
+                return target.models.contains(member.model)
+            }
+            let canResolve: Bool
+            if group.strategy == .manual {
+                if let first = group.members.first(where: \.enabled) {
+                    canResolve = members.contains(where: { $0.id == first.id })
+                } else { canResolve = false }
+            } else { canResolve = !members.isEmpty }
+            if canResolve { models.append(("group/\(group.id)", group.name, "路由组")) }
+        }
+        return models
+    }
     var totalRequests: Int { state.usage.count }
-    var totalTokens: Int { state.usage.reduce(0) { $0 + $1.inputTokens + $1.outputTokens } }
+    var totalRequests24h: Int { state.usage.filter { $0.time >= Date().addingTimeInterval(-86_400) }.count }
+    var totalTokens24h: Int {
+        state.usage.filter { $0.time >= Date().addingTimeInterval(-86_400) }
+            .reduce(0) { $0 + $1.inputTokens + $1.outputTokens }
+    }
     var recentFailures: Int { state.usage.filter { $0.statusCode >= 400 }.count }
 
     func snapshot() -> PersistentState { state }
+
+    func makeBackupPayload() throws -> EncryptedBackupPayload {
+        guard !persistenceBlocked else { throw BackupError.malformed }
+        var backupState = state
+        backupState.gateway.enabled = false // Restores are never started without a fresh user action.
+        let refs = Set(state.providers.flatMap { $0.accounts.map(\.secretRef) })
+        guard refs.count <= 512 else { throw BackupError.tooLarge }
+        var secrets: [String: String] = [:]
+        for ref in refs {
+            if let secret = try SecretStore.shared.readRequired("provider-secret-\(ref)"), !secret.isEmpty {
+                secrets[ref] = secret
+            }
+        }
+        let payload = EncryptedBackupPayload(state: backupState, gatewayKey: gatewayKey, secrets: secrets)
+        try Self.validateBackupPayload(payload, state: backupState)
+        return payload
+    }
+
+    func restoreBackupPayload(_ payload: EncryptedBackupPayload) throws {
+        // A validated backup is also the recovery path for a damaged configuration file.
+        var restored = payload.state
+        restored.gateway.enabled = false
+        try Self.validateBackupPayload(payload, state: restored)
+        var stagedSecrets: [String: String] = [:]
+        let transactionID = UUID().uuidString.lowercased()
+        for providerIndex in restored.providers.indices {
+            for accountIndex in restored.providers[providerIndex].accounts.indices {
+                let oldRef = restored.providers[providerIndex].accounts[accountIndex].secretRef
+                let newRef = "restore-\(transactionID)-\(UUID().uuidString.lowercased())"
+                restored.providers[providerIndex].accounts[accountIndex].secretRef = newRef
+                if let secret = payload.secrets[oldRef] { stagedSecrets[newRef] = secret }
+            }
+        }
+        var rewrittenPayload = payload
+        rewrittenPayload.state = restored
+        rewrittenPayload.secrets = stagedSecrets
+        try Self.validateBackupPayload(rewrittenPayload, state: restored)
+        let stateData = try JSONEncoder.allIn.encode(restored)
+        let oldRefs = Set(state.providers.flatMap { $0.accounts.map(\.secretRef) })
+        let oldGatewayKey = try SecretStore.shared.readRequired("gateway-key")
+        guard let oldGatewayKey, !oldGatewayKey.isEmpty else { throw BackupError.derivationFailed }
+
+        // Persist a stopped version before changing the active gateway key or any live credential.
+        // If the process exits mid-restore, a valid pre-existing state can never auto-start.
+        if !persistenceBlocked {
+            var stopped = state
+            stopped.gateway.enabled = false
+            try JSONEncoder.allIn.encode(stopped).write(to: LocalPaths.state, options: .atomic)
+            state = stopped
+        }
+        listenerGeneration = UUID()
+        server?.stop(); server = nil; isRunning = false
+
+        var stagedWritten: [String] = []
+        var gatewayKeyChanged = false
+        do {
+            for (ref, secret) in stagedSecrets {
+                let key = "provider-secret-\(ref)"
+                guard SecretStore.shared.write(secret, for: key) else { throw BackupError.derivationFailed }
+                stagedWritten.append(key)
+            }
+            guard SecretStore.shared.write(payload.gatewayKey, for: "gateway-key") else { throw BackupError.derivationFailed }
+            gatewayKeyChanged = true
+            try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
+            try stateData.write(to: LocalPaths.state, options: .atomic)
+        } catch {
+            // An atomic rename can succeed immediately before an I/O error is reported.
+            // If the committed file is byte-for-byte the prepared state, keep its staged keys.
+            if (try? Data(contentsOf: LocalPaths.state)) == stateData {
+                state = restored
+                gatewayKey = payload.gatewayKey
+                persistenceBlocked = false
+                lastServerError = nil
+                for ref in oldRefs { _ = SecretStore.shared.delete("provider-secret-\(ref)") }
+                return
+            }
+            let gatewayRolledBack = !gatewayKeyChanged || SecretStore.shared.write(oldGatewayKey, for: "gateway-key")
+            let stagedRemoved = stagedWritten.reversed().reduce(true) { SecretStore.shared.delete($1) && $0 }
+            if !gatewayRolledBack || !stagedRemoved {
+                persistenceBlocked = true
+                lastServerError = "备份恢复失败且钥匙串回滚无法确认；为避免凭据错配，网关已保持停止。"
+                throw BackupError.rollbackFailed
+            }
+            throw error
+        }
+        state = restored
+        gatewayKey = payload.gatewayKey
+        persistenceBlocked = false
+        lastServerError = nil
+        // The new state references only staged IDs. Old credentials can now be removed safely.
+        for ref in oldRefs { _ = SecretStore.shared.delete("provider-secret-\(ref)") }
+    }
+
+    private static func validateBackupPayload(_ payload: EncryptedBackupPayload, state: PersistentState) throws {
+        let key = payload.gatewayKey
+        guard key.utf8.count >= 32, key.utf8.count <= 512,
+              key.utf8.allSatisfy({ (33...126).contains($0) }),
+              state.providers.count <= 200, state.groups.count <= 200,
+              state.usage.count <= 20_000, state.logLines.count <= 500,
+              (1024...65535).contains(state.gateway.port),
+              (1...(128 * 1024 * 1024)).contains(state.gateway.maxRequestBytes),
+              (5...600).contains(state.gateway.timeoutSeconds),
+              (0...100_000).contains(state.gateway.requestsPerMinute),
+              (1...256).contains(state.gateway.maxConcurrentRequests) else { throw BackupError.malformed }
+        let reservedHeaders: Set<String> = ["authorization", "x-api-key", "anthropic-version", "anthropic-beta", "proxy-authorization", "cookie", "set-cookie", "host", "content-type", "accept", "origin", "referer", "forwarded", "transfer-encoding", "content-length"]
+        let providerIDs = state.providers.map(\.id)
+        guard Set(providerIDs).count == providerIDs.count,
+              state.providers.allSatisfy({ provider in
+                  !provider.id.isEmpty && provider.id.utf8.count <= 128 &&
+                  !provider.name.isEmpty && provider.name.utf8.count <= 512 &&
+                  provider.endpoint.utf8.count <= 4096 && EndpointPolicy.validate(provider.endpoint) == nil &&
+                  provider.models.count <= 1000 && provider.accounts.count <= 256 && provider.defaultHeaders.count <= 128 &&
+                  provider.defaultHeaders.allSatisfy { key, value in
+                      HTTPParser.validHeaderName(key) && key.utf8.count <= 128 &&
+                      !reservedHeaders.contains(key.lowercased()) && !key.lowercased().hasPrefix("proxy-") &&
+                      !key.lowercased().hasPrefix("sec-") && !key.lowercased().hasPrefix("access-control-") &&
+                      value.utf8.count <= 4096 && value.utf8.allSatisfy({ (32...126).contains($0) })
+                  }
+              }) else { throw BackupError.malformed }
+        guard state.usage.allSatisfy({ record in
+                  (0...Int32.max).contains(record.inputTokens) && (0...Int32.max).contains(record.outputTokens) &&
+                  (0...86_400_000).contains(record.durationMs) && (100...599).contains(record.statusCode) &&
+                  record.model.utf8.count <= 512 && record.provider.utf8.count <= 512 && record.note.utf8.count <= 4096
+              }),
+              state.logLines.allSatisfy({ $0.utf8.count <= 4096 }) else {
+            throw BackupError.malformed
+        }
+        let groups = state.groups.map(\.id)
+        guard Set(groups).count == groups.count else { throw BackupError.malformed }
+        let accounts = state.providers.flatMap(\.accounts)
+        let refs = accounts.map(\.secretRef)
+        guard accounts.count <= 512,
+              refs.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 }), Set(refs).count == refs.count,
+              Set(accounts.map(\.id)).count == accounts.count,
+              accounts.allSatisfy({ (0...100).contains($0.weight) }),
+              payload.secrets.keys.allSatisfy(refs.contains),
+              payload.secrets.values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16_384 && $0.utf8.allSatisfy({ (33...126).contains($0) }) }) else {
+            throw BackupError.malformed
+        }
+        let idSet = Set(providerIDs)
+        guard state.groups.allSatisfy({ group in
+            !group.id.isEmpty && group.id.utf8.count <= 128 && group.name.utf8.count <= 512 && group.members.count <= 512 &&
+            group.members.allSatisfy { idSet.contains($0.providerID) && !$0.model.isEmpty && $0.model.utf8.count <= 512 }
+        }) else { throw BackupError.malformed }
+        do { try PrivacySession.validate(state.privacy) }
+        catch { throw BackupError.malformed }
+    }
+
     func runtimeConfig() -> GatewayRuntimeConfig {
         var secrets: [String: String] = [:]
         for p in state.providers {

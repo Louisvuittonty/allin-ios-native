@@ -22,8 +22,8 @@ struct HomeView: View {
                     MetricTile(title: "可用模型", value: "\(store.modelCount)", symbol: "sparkles.rectangle.stack", tint: .cyan)
                 }
                 HStack(spacing: 12) {
-                    MetricTile(title: "累计请求", value: formatCount(store.totalRequests), symbol: "arrow.left.arrow.right", tint: .orange)
-                    MetricTile(title: "累计 Token", value: formatCount(store.totalTokens), symbol: "number", tint: .purple)
+                    MetricTile(title: "24 小时请求", value: formatCount(store.totalRequests24h), symbol: "arrow.left.arrow.right", tint: .orange)
+                    MetricTile(title: "24 小时 Token", value: formatCount(store.totalTokens24h), symbol: "number", tint: .purple)
                 }
                 if store.recentFailures > 0 {
                     Label("记录到 \(store.recentFailures) 次失败响应", systemImage: "exclamationmark.triangle.fill")

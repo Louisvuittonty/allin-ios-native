@@ -76,7 +76,14 @@ final class GatewayConnection {
     }
     func start() {
         connection.stateUpdateHandler = { [weak self] state in
-            switch state { case .failed, .cancelled: self?.cancel(); default: break }
+            switch state {
+            case .failed: self?.cancel()
+            case .cancelled:
+                // NWConnection's cancelled state is terminal/local; it is not a reliable
+                // peer-disconnect signal. Receive EOF can be a legal HTTP request half-close.
+                break
+            default: break
+            }
         }
         connection.start(queue: queue)
         armDeadline(15)
@@ -95,8 +102,6 @@ final class GatewayConnection {
     private func run() async {
         let writer = GatewayResponseWriter(connection: connection)
         var monitor: Task<Void, Never>?
-        // Keep the socket alive until any generated error response has been sent as well.
-        defer { monitor?.cancel() }
         do {
             guard let config = await configuration() else { throw GatewayFailure(503, "gateway unavailable") }
             try Task.checkCancellation()
@@ -461,6 +466,21 @@ actor GatewayRouter {
 }
 
 struct GatewayOutboundPolicy {
+    static func validateDefaultHeaders(_ headers: [String: String]) throws {
+        let forbidden = Set(["authorization", "x-api-key", "anthropic-beta", "anthropic-version", "proxy-authorization", "proxy-authenticate", "cookie", "set-cookie", "host", "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "content-type", "accept"])
+        guard headers.count <= 128 else { throw GatewayFailure(422, "too many provider default headers") }
+        for (name, value) in headers {
+            let lower = name.lowercased()
+            guard HTTPParser.validHeaderName(name), name.utf8.count <= 128,
+                  !forbidden.contains(lower), !lower.hasPrefix("proxy-"),
+                  !lower.hasPrefix("sec-"), !lower.hasPrefix("access-control-"),
+                  !value.isEmpty, value.utf8.count <= 4096,
+                  value.utf8.allSatisfy({ (32...126).contains($0) }) else {
+                throw GatewayFailure(422, "provider contains unsafe default headers")
+            }
+        }
+    }
+
     static func request(provider: Provider, secret: String, protocolKind: GatewayProtocol, body: Data,
                         streaming: Bool, incomingHeaders: [String: String], ownPort: UInt16,
                         timeout: Int) throws -> URLRequest {
@@ -500,19 +520,8 @@ struct GatewayOutboundPolicy {
                 request.setValue(beta, forHTTPHeaderField: "anthropic-beta")
             }
         } else { request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization") }
-        let forbidden = ["authorization", "proxy-authorization", "proxy-authenticate", "cookie", "set-cookie", "host",
-            "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "forwarded",
-            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-api-key", "anthropic-version", "content-type"]
-        for (name, value) in provider.defaultHeaders {
-            let lower = name.lowercased()
-            guard HTTPParser.validHeaderName(name), !forbidden.contains(lower), !lower.hasPrefix("proxy-"),
-                  !lower.hasPrefix("sec-"), !lower.hasPrefix("access-control-"),
-                  !value.isEmpty, value.utf8.count <= 4096,
-                  value.utf8.allSatisfy({ (32...126).contains($0) }) else {
-                throw GatewayFailure(422, "provider contains unsafe default headers")
-            }
-            request.setValue(value, forHTTPHeaderField: name)
-        }
+        try validateDefaultHeaders(provider.defaultHeaders)
+        for (name, value) in provider.defaultHeaders { request.setValue(value, forHTTPHeaderField: name) }
         return request
     }
 }

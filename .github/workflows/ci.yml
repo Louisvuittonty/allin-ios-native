@@ -5,6 +5,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      package_ipa:
+        description: 'Package an unsigned IPA after parity and device-build review'
+        required: true
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,14 +29,19 @@ jobs:
         run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
       - name: Run unit tests
         run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' CODE_SIGNING_ALLOWED=NO test
+      - name: Build iOS device app without packaging
+        run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
       - name: Build unsigned device archive
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_ipa }}
         run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AllIn.xcarchive" CODE_SIGNING_ALLOWED=NO archive
       - name: Package unsigned IPA
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_ipa }}
         run: |
           mkdir -p "$RUNNER_TEMP/export/Payload"
           cp -R "$RUNNER_TEMP/AllIn.xcarchive/Products/Applications/AllIn.app" "$RUNNER_TEMP/export/Payload/"
           (cd "$RUNNER_TEMP/export" && zip -qr "$RUNNER_TEMP/AllIn_iOS_unsigned.ipa" Payload)
       - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_ipa }}
         with:
           name: AllIn-iOS-unsigned
           path: ${{ runner.temp }}/AllIn_iOS_unsigned.ipa

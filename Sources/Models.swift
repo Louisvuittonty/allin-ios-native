@@ -67,7 +67,26 @@ struct PrivacySettings: Codable {
     var maskKeys: Bool = true
     var maskEmails: Bool = true
     var maskPhones: Bool = true
+    var maskNationalIDs: Bool = false
+    var maskBankCards: Bool = false
+    var maskLandlines: Bool = false
     var customPatterns: [String] = []
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, maskKeys, maskEmails, maskPhones, maskNationalIDs, maskBankCards, maskLandlines, customPatterns
+    }
+    init() {}
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        maskKeys = try values.decodeIfPresent(Bool.self, forKey: .maskKeys) ?? true
+        maskEmails = try values.decodeIfPresent(Bool.self, forKey: .maskEmails) ?? true
+        maskPhones = try values.decodeIfPresent(Bool.self, forKey: .maskPhones) ?? true
+        maskNationalIDs = try values.decodeIfPresent(Bool.self, forKey: .maskNationalIDs) ?? false
+        maskBankCards = try values.decodeIfPresent(Bool.self, forKey: .maskBankCards) ?? false
+        maskLandlines = try values.decodeIfPresent(Bool.self, forKey: .maskLandlines) ?? false
+        customPatterns = try values.decodeIfPresent([String].self, forKey: .customPatterns) ?? []
+    }
 }
 
 struct UsageRecord: Codable, Identifiable {

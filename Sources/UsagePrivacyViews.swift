@@ -12,6 +12,8 @@ private struct DailyUsage: Identifiable {
 struct GovernanceView: View {
     @ObservedObject var store: GatewayStore
     @State private var confirmClear = false
+    @State private var exportURL: URL?
+    @State private var exportError: String?
 
     private var daily: [DailyUsage] {
         let grouped = Dictionary(grouping: store.state.usage) { Calendar.current.startOfDay(for: $0.time) }
@@ -61,14 +63,21 @@ struct GovernanceView: View {
 
                 VStack(alignment: .leading, spacing: 12) {
                     SectionHeading(title: "记录管理", subtitle: "CSV 导出使用网关本地 usage 数据")
-                    if let url = store.exportCSV() {
+                    Button {
+                        exportError = nil
+                        exportURL = store.exportCSV()
+                        if exportURL == nil { exportError = "CSV 生成失败，请重试。" }
+                    } label: {
+                        Label("准备导出 CSV", systemImage: "doc.badge.arrow.up")
+                            .frame(maxWidth: .infinity).padding(.vertical, 4)
+                    }.buttonStyle(.borderedProminent)
+                    if let url = exportURL {
                         ShareLink(item: url, subject: Text("All In 用量 CSV"), preview: SharePreview("All In 用量记录")) {
-                            Label("分享 / 导出 CSV", systemImage: "square.and.arrow.up")
-                                .frame(maxWidth: .infinity).padding(.vertical, 4)
-                        }.buttonStyle(.borderedProminent)
-                    } else {
-                        Label("CSV 暂不可生成", systemImage: "exclamationmark.circle")
-                            .font(.footnote).foregroundStyle(.secondary)
+                            Label("分享已生成的 CSV", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    if let exportError {
+                        Text(exportError).font(.footnote).foregroundStyle(.red)
                     }
                     Button(role: .destructive) { confirmClear = true } label: {
                         Label("清除全部用量记录", systemImage: "trash")
@@ -80,8 +89,12 @@ struct GovernanceView: View {
                 recentLogs
             }.padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 32)
         }
+        .onChange(of: store.state.usage.last?.id) { _, _ in
+            exportURL = nil
+            exportError = nil
+        }
         .confirmationDialog("清除所有用量记录？此操作不可撤销。", isPresented: $confirmClear, titleVisibility: .visible) {
-            Button("清除记录", role: .destructive) { store.clearUsage() }
+            Button("清除记录", role: .destructive) { exportURL = nil; store.clearUsage() }
         }
     }
 
@@ -107,31 +120,20 @@ struct PrivacyView: View {
     @State private var patternError: String?
 
     private var settings: PrivacySettings { store.state.privacy }
-    private var patterns: [String] {
-        var values: [String] = []
-        if settings.maskKeys { values += ["\\bsk-[A-Za-z0-9_-]{12,}\\b", "(?i)bearer\\s+[A-Za-z0-9._~-]{16,}"] }
-        if settings.maskEmails { values.append("[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}") }
-        if settings.maskPhones { values.append("(?<![0-9])1[3-9][0-9]{9}(?![0-9])") }
-        values += settings.customPatterns
-        return values
-    }
     private var preview: String {
-        guard settings.enabled, !sample.isEmpty else { return sample }
-        var output = sample
-        var replacements: [String: String] = [:]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
-            let source = output as NSString
-            let matches = regex.matches(in: output, range: NSRange(location: 0, length: source.length))
-            for match in matches.reversed() {
-                let original = source.substring(with: match.range)
-                let token = "__ALLIN_PRIVATE_\(replacements.count)__"
-                replacements[token] = original
-                output = (output as NSString).replacingCharacters(in: match.range, with: token)
+        guard !sample.isEmpty else { return "" }
+        do {
+            if !store.state.privacy.enabled { return sample }
+            try PrivacySession.validate(settings)
+            var session = PrivacySession(settings: settings)
+            var output = try session.redactText(sample)
+            for token in session.replacements.keys {
+                output = output.replacingOccurrences(of: token, with: "[redacted]")
             }
+            return output
+        } catch {
+            return "隐私规则无效：\(error.localizedDescription)"
         }
-        for token in replacements.keys.sorted() { output = output.replacingOccurrences(of: token, with: "[redacted]") }
-        return output
     }
 
     var body: some View {
@@ -148,6 +150,11 @@ struct PrivacyView: View {
                     Toggle("API Key 与 Bearer 凭据", isOn: binding(\.maskKeys)).tint(.green)
                     Toggle("电子邮件地址", isOn: binding(\.maskEmails)).tint(.green)
                     Toggle("中国大陆手机号", isOn: binding(\.maskPhones)).tint(.green)
+                    Toggle("居民身份证号", isOn: binding(\.maskNationalIDs)).tint(.green)
+                    Toggle("银行卡号", isOn: binding(\.maskBankCards)).tint(.green)
+                    Toggle("固定电话", isOn: binding(\.maskLandlines)).tint(.green)
+                    Text("银行卡识别为 13–19 位数字串。号码如未完整输入边界，可能按安全规则拒绝识别。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }.glassCard()
 
                 VStack(alignment: .leading, spacing: 11) {
@@ -194,7 +201,7 @@ struct PrivacyView: View {
                         .foregroundStyle(sample.isEmpty ? .secondary : .primary)
                         .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    Text("沙盒使用网关中的相同模式和大小写不敏感匹配。匹配无效的正则会被忽略，和运行时一致。")
+                    Text("沙盒直接调用网关 PrivacySession；匹配内容显示为 [redacted]。无效规则会显示校验错误，文本始终留在此设备内存中。")
                         .font(.caption).foregroundStyle(.secondary)
                 }.glassCard()
             }.padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 32)
@@ -207,13 +214,16 @@ struct PrivacyView: View {
         })
     }
     private func addPattern() {
-        guard (try? NSRegularExpression(pattern: newPattern)) != nil else {
-            patternError = "正则表达式无效，未保存。"; return
-        }
         var updated = settings
         if !updated.customPatterns.contains(newPattern) { updated.customPatterns.append(newPattern) }
-        store.updatePrivacy { $0 = updated }
-        newPattern = ""; patternError = nil
+        do {
+            try PrivacySession.validate(updated)
+            store.updatePrivacy { $0 = updated }
+            newPattern = ""
+            patternError = nil
+        } catch {
+            patternError = "正则表达式无效，未保存：\(error.localizedDescription)"
+        }
     }
     private func removePattern(at index: Int) {
         var updated = settings; updated.customPatterns.remove(at: index)

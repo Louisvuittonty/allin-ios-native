@@ -1,34 +1,83 @@
 import SwiftUI
 import UIKit
+import Darwin
+
+private func currentLANIPv4() -> String? {
+    var head: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&head) == 0, let first = head else { return nil }
+    defer { freeifaddrs(first) }
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    var candidates: [(priority: Int, address: String)] = []
+    while let current = cursor {
+        let item = current.pointee
+        if let address = item.ifa_addr,
+           item.ifa_flags & UInt32(IFF_UP) != 0,
+           Int32(address.pointee.sa_family) == AF_INET {
+            let name = String(cString: item.ifa_name)
+            guard name == "en0" || name == "en1" else {
+                cursor = item.ifa_next
+                continue
+            }
+            let priority = name == "en0" ? 0 : 1
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let status = getnameinfo(address, socklen_t(address.pointee.sa_len), &host,
+                                     socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            if status == 0 {
+                let value = String(cString: host)
+                if !value.hasPrefix("127.") && !value.hasPrefix("169.254.") && value != "0.0.0.0" {
+                    candidates.append((priority, value))
+                }
+            }
+        }
+        cursor = item.ifa_next
+    }
+    return candidates.sorted { $0.priority < $1.priority }.first?.address
+}
 
 struct AccessView: View {
     @ObservedObject var store: GatewayStore
     @State private var search = ""
     @State private var copied = false
+    @State private var lanIPv4: String?
 
     private var baseURL: String { "http://127.0.0.1:\(store.state.gateway.port)/v1" }
     private var exposed: [(id: String, name: String, owner: String)] {
-        var values: [(String, String, String)] = []
-        for provider in store.state.providers where provider.enabled && provider.accounts.contains(where: \.enabled) {
-            for model in provider.models { values.append(("\(provider.id)/\(model)", model, provider.name)) }
+        store.publicModelCatalog.filter {
+            search.isEmpty || $0.id.localizedCaseInsensitiveContains(search) ||
+            $0.name.localizedCaseInsensitiveContains(search) || $0.owner.localizedCaseInsensitiveContains(search)
         }
-        for group in store.state.groups where group.enabled { values.append(("group/\(group.id)", group.name, "路由组")) }
-        return values.filter { search.isEmpty || $0.0.localizedCaseInsensitiveContains(search) || $0.1.localizedCaseInsensitiveContains(search) || $0.2.localizedCaseInsensitiveContains(search) }
     }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 17) {
-                SectionHeading(title: "连接你的客户端", subtitle: "OpenAI-compatible · Anthropic Messages")
+                SectionHeading(title: "连接你的客户端", subtitle: "Chat Completions · Responses · Messages")
                 VStack(alignment: .leading, spacing: 14) {
                     Label("API Base URL", systemImage: "link").font(.headline)
                     Text(baseURL).font(.system(.subheadline, design: .monospaced))
                         .textSelection(.enabled).lineLimit(2)
+                    Text(baseURL).font(.system(.subheadline, design: .monospaced))
+                        .textSelection(.enabled).lineLimit(2)
+                    if let lanIPv4 {
+                        Label("局域网接入", systemImage: "wifi")
+                            .font(.headline)
+                        Text("http://\(lanIPv4):\(store.state.gateway.port)/v1")
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textSelection(.enabled).lineLimit(2)
+                        Button {
+                            UIPasteboard.general.string = "http://\(lanIPv4):\(store.state.gateway.port)/v1"; copied = true
+                        } label: { Label("复制局域网地址", systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Text("未检测到可用的 Wi‑Fi IPv4 地址。可刷新后重试。")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Button {
+                        lanIPv4 = currentLANIPv4()
                         UIPasteboard.general.string = baseURL; copied = true
-                    } label: { Label("复制地址", systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
+                    } label: { Label("复制本机地址", systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
                         .buttonStyle(.borderedProminent)
-                    Text("API Key 使用首页显示的网关密钥，而不是供应商密钥。局域网客户端需将 127.0.0.1 替换为此设备的局域网 IP。")
+                    Text("API Key 使用首页显示的网关密钥，而不是供应商密钥。局域网客户端需与此设备连接同一 Wi‑Fi。普通 HTTP 不加密，仅在可信私有网络使用。")
                         .font(.footnote).foregroundStyle(.secondary)
                     StatusPill(title: store.isRunning ? "网关运行中" : "请先启动网关", active: store.isRunning)
                 }.glassCard()
@@ -36,6 +85,7 @@ struct AccessView: View {
                     SectionHeading(title: "协议入口")
                     endpoint("GET", "/v1/models", "模型发现（须携带网关密钥）")
                     endpoint("POST", "/v1/chat/completions", "OpenAI Chat Completions")
+                    endpoint("POST", "/v1/responses", "OpenAI Responses")
                     endpoint("POST", "/v1/messages", "Anthropic Messages")
                     endpoint("GET", "/api/health", "本地健康检查")
                     Text("跨协议仅保证网关已实现的文本字段转换；专用工具、音视频与完整事件流语义不能视为完整兼容。")
@@ -71,6 +121,7 @@ struct AccessView: View {
                 }.glassCard()
             }.padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 32)
         }
+        .onAppear { lanIPv4 = currentLANIPv4() }
         .alert("已复制", isPresented: $copied) { Button("好", role: .cancel) {} }
     }
 
@@ -140,12 +191,19 @@ struct SettingsView: View {
                 Label("iOS 后台运行时间受系统限制；前台服务状态才可视为可靠。", systemImage: "iphone.gen3.radiowaves.left.and.right")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Section("安全备份") {
+                NavigationLink {
+                    BackupRestoreView(store: store)
+                } label: {
+                    Label("加密备份与恢复", systemImage: "lock.doc")
+                }
+            }
             Section("说明") {
                 NavigationLink("支持范围与限制", destination: LimitationsView())
                 LabeledContent("数据位置", value: "此设备应用沙盒")
                 Text("供应商 API Key 使用 iOS 钥匙串；网关设置、路由和用量记录保存在本地应用数据目录。")
                     .font(.footnote).foregroundStyle(.secondary)
-                Label("加密备份 / 恢复尚未实现", systemImage: "externaldrive.badge.exclamationmark")
+                Label("包含凭据的完整配置备份采用口令加密；恢复前可预览影响并显式确认。", systemImage: "lock.doc")
                     .font(.footnote).foregroundStyle(.orange)
             }
         }
@@ -193,10 +251,8 @@ struct LimitationsView: View {
                 limitation("路由", "顺序主备、轮询、低负载和手动策略配置；成员可启停、排序，模型 ID 可由用户选入。当前手动策略按顺序尝试，不支持单请求强制指定成员。")
                 limitation("专用授权", "WorkBuddy、MiniMax 等服务的浏览器 OAuth、设备码登录、令牌刷新和专有会话还未接入。不会显示假登录按钮，也不会把 API Key 标成 OAuth。")
                 limitation("协议边界", "专有工具调用、图像 / 音频 / 视频、供应商扩展字段及完整流式事件转换未承诺支持。仅支持当前网关实现的文本聊天兼容路径。")
-                limitation("备份", "当前没有加密导入 / 导出能力。配置文件包含非凭据设置，API Key 分别保存在钥匙串；请勿手动分享应用沙盒数据。")
+                limitation("备份", "设置、路由、用量和网关 / 供应商凭据可导出为 PBKDF2-HMAC-SHA256（600,000 次）+ AES-256-GCM 加密文件；恢复具有口令校验、结构验证、Keychain 回滚和显式覆盖确认，恢复后不会自动启动网关。")
                 limitation("运行环境", "网关在 iOS 应用进程内运行。系统可能挂起后台应用；本版本没有常驻后台服务保证。")
-                Text("为未来的专用授权，供应商编辑流程预留 ProviderAuthenticationAdapter 集成边界；没有适配器实现前，界面不会启动外部授权流程。")
-                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 5)
             }.padding(18)
         }
         .navigationTitle("支持范围")
