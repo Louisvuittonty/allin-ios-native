@@ -8,6 +8,35 @@ struct GatewayConfig: Codable {
     var requestsPerMinute: Int = 0
     var maxConcurrentRequests: Int = 16
     var allowBareModelNames: Bool = false
+    var maxContextTokens: Int = 0
+    var reserveOutputTokens: Int = 4096
+    var maxOutputTokens: Int = 0
+    var keepRecentMessages: Int = 12
+
+    private enum CodingKeys: String, CodingKey {
+        case port, enabled, maxRequestBytes, timeoutSeconds, requestsPerMinute, maxConcurrentRequests
+        case allowBareModelNames, maxContextTokens, reserveOutputTokens, maxOutputTokens, keepRecentMessages
+    }
+    init() {}
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        port = min(65535, max(1024, try values.decodeIfPresent(Int.self, forKey: .port) ?? 3425))
+        enabled = try values.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        maxRequestBytes = min(128 * 1024 * 1024, max(1024 * 1024, try values.decodeIfPresent(Int.self, forKey: .maxRequestBytes) ?? 8 * 1024 * 1024))
+        timeoutSeconds = min(600, max(5, try values.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 120))
+        requestsPerMinute = min(100_000, max(0, try values.decodeIfPresent(Int.self, forKey: .requestsPerMinute) ?? 0))
+        maxConcurrentRequests = min(256, max(1, try values.decodeIfPresent(Int.self, forKey: .maxConcurrentRequests) ?? 16))
+        allowBareModelNames = try values.decodeIfPresent(Bool.self, forKey: .allowBareModelNames) ?? false
+        maxContextTokens = min(2_000_000, max(0, try values.decodeIfPresent(Int.self, forKey: .maxContextTokens) ?? 0))
+        reserveOutputTokens = min(200_000, max(0, try values.decodeIfPresent(Int.self, forKey: .reserveOutputTokens) ?? 4096))
+        maxOutputTokens = min(2_000_000, max(0, try values.decodeIfPresent(Int.self, forKey: .maxOutputTokens) ?? 0))
+        keepRecentMessages = min(500, max(0, try values.decodeIfPresent(Int.self, forKey: .keepRecentMessages) ?? 12))
+        if maxContextTokens > 0 {
+            let ceiling = maxContextTokens - 1
+            reserveOutputTokens = min(reserveOutputTokens, ceiling)
+            maxOutputTokens = min(maxOutputTokens, ceiling)
+        }
+    }
 }
 
 enum ProviderProtocol: String, Codable, CaseIterable, Identifiable {
@@ -99,6 +128,18 @@ struct UsageRecord: Codable, Identifiable {
     var outputTokens: Int = 0
     var durationMs: Int = 0
     var note: String = ""
+    var attemptNumber: Int? = nil
+    var tokenUsageObserved: Bool? = nil
+    var streamCompleted: Bool? = nil
+    var timeToFirstByteMs: Int? = nil
+
+    static func saturatedAdd(_ lhs: Int, _ rhs: Int) -> Int {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int.max : sum
+    }
+    var safeTokenTotal: Int {
+        Self.saturatedAdd(max(0, inputTokens), max(0, outputTokens))
+    }
 }
 
 struct PersistentState: Codable {
@@ -141,4 +182,6 @@ enum LocalPaths {
             .appendingPathComponent("AllIn", isDirectory: true)
     }
     static var state: URL { support.appendingPathComponent("state.json") }
+    static var restoreJournal: URL { support.appendingPathComponent("restore-transaction.json") }
+    static func restoreStateBackup(_ id: String) -> URL { support.appendingPathComponent("restore-state-\(id).bak") }
 }

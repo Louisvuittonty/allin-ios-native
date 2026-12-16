@@ -49,7 +49,7 @@ struct BackupRestoreView: View {
                     Label(busy ? "正在读取…" : "选择备份文件", systemImage: "folder")
                 }
                 .disabled(busy || importPassword.count < 12 || importPassword.count > 1024)
-                Text("恢复会替换当前设置、路由、用量和钥匙串凭据，并使现有网关密钥失效。只有在确认页再次同意后才会提交；网关恢复为停止状态。")
+                Text("恢复会替换当前设置、路由、用量和钥匙串凭据，并切换到备份中的网关密钥，使现有客户端通常需要重新配置；若备份来自同一密钥快照，原授权密钥可能继续有效。只有确认后才提交；网关恢复为停止状态。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }

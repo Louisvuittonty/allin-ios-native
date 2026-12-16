@@ -186,8 +186,13 @@ struct GatewayJSONDocument {
 
 struct GatewayJSONScanner {
     let bytes: [UInt8]
+    let maximumFields: Int
     var index = 0
     var fields = 0
+    init(bytes: [UInt8], maximumFields: Int = 16_384) {
+        self.bytes = bytes
+        self.maximumFields = maximumFields
+    }
     var modelRange: Range<Int>?
     mutating func whitespace() {
         while index < bytes.count && [9, 10, 13, 32].contains(bytes[index]) { index += 1 }
@@ -205,7 +210,7 @@ struct GatewayJSONScanner {
                 guard let key = try? JSONSerialization.jsonObject(with: Data(bytes[keyRange]), options: [.fragmentsAllowed]) as? String,
                       keys.insert(key).inserted else { throw GatewayFailure(400, "duplicate or invalid JSON key") }
                 fields += 1
-                guard fields <= 16_384 else { throw GatewayFailure(400, "JSON field limit exceeded") }
+                guard fields <= maximumFields else { throw GatewayFailure(400, "JSON field limit exceeded") }
                 whitespace(); guard consume(58) else { throw GatewayFailure(400, "invalid JSON") }
                 whitespace(); let start = index
                 try value(depth: depth + 1)

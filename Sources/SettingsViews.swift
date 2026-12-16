@@ -177,6 +177,22 @@ struct SettingsView: View {
                 Stepper(value: concurrency, in: 1...256) {
                     LabeledContent("最大并发", value: "\(concurrency.wrappedValue)")
                 }
+                Stepper(value: contextBudget, in: 0...2_000_000, step: 1000) {
+                    LabeledContent("近似上下文上限", value: contextBudget.wrappedValue == 0 ? "不限" : "\(contextBudget.wrappedValue) tokens")
+                }
+                Stepper(value: outputBudget, in: 0...(contextBudget.wrappedValue > 0 ? min(200_000, max(0, contextBudget.wrappedValue - 1)) : 200_000), step: 256) {
+                    LabeledContent("最大输出 tokens", value: outputBudget.wrappedValue == 0 ? "不改写" : "\(outputBudget.wrappedValue)")
+                }
+                if contextBudget.wrappedValue > 0 {
+                    Stepper(value: reserveBudget, in: 0...(contextBudget.wrappedValue > 0 ? min(200_000, max(0, contextBudget.wrappedValue - max(1, outputBudget.wrappedValue))) : 200_000), step: 256) {
+                        LabeledContent("输出预留", value: "\(reserveBudget.wrappedValue) tokens")
+                    }
+                    Stepper(value: keepRecent, in: 0...64) {
+                        LabeledContent("优先保留最近消息", value: "\(keepRecent.wrappedValue) 条")
+                    }
+                }
+                Text("粗略估算，不是模型 tokenizer；超限只移除较早的纯文本对话并保留 system / 最新 user。多模态或工具上下文无法安全裁剪时会拒绝请求，不会静默丢字段。0 表示关闭对应限制。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Toggle("接受不带供应商前缀的模型名", isOn: Binding(
                     get: { store.state.gateway.allowBareModelNames },
                     set: { value in store.updateGateway { $0.allowBareModelNames = value } }
@@ -234,6 +250,25 @@ struct SettingsView: View {
     private var concurrency: Binding<Int> {
         Binding(get: { store.state.gateway.maxConcurrentRequests }, set: { value in store.updateGateway { $0.maxConcurrentRequests = value } })
     }
+    private var contextBudget: Binding<Int> {
+        Binding(get: { store.state.gateway.maxContextTokens }, set: { value in
+            store.updateGateway {
+                $0.maxContextTokens = value
+                let ceiling = value > 0 ? max(0, value - 1) : 200_000
+                $0.reserveOutputTokens = min($0.reserveOutputTokens, ceiling)
+                $0.maxOutputTokens = min($0.maxOutputTokens, ceiling)
+            }
+        })
+    }
+    private var outputBudget: Binding<Int> {
+        Binding(get: { store.state.gateway.maxOutputTokens }, set: { value in store.updateGateway { $0.maxOutputTokens = value } })
+    }
+    private var reserveBudget: Binding<Int> {
+        Binding(get: { store.state.gateway.reserveOutputTokens }, set: { value in store.updateGateway { $0.reserveOutputTokens = value } })
+    }
+    private var keepRecent: Binding<Int> {
+        Binding(get: { store.state.gateway.keepRecentMessages }, set: { value in store.updateGateway { $0.keepRecentMessages = value } })
+    }
     private func applyPort() {
         guard let port = Int(portText), (1024...65535).contains(port) else {
             portMessage = "端口必须是 1024–65535 之间的整数。"; return
@@ -251,7 +286,7 @@ struct LimitationsView: View {
                 limitation("路由", "顺序主备、轮询、低负载和手动策略配置；成员可启停、排序，模型 ID 可由用户选入。当前手动策略按顺序尝试，不支持单请求强制指定成员。")
                 limitation("专用授权", "WorkBuddy、MiniMax 等服务的浏览器 OAuth、设备码登录、令牌刷新和专有会话还未接入。不会显示假登录按钮，也不会把 API Key 标成 OAuth。")
                 limitation("协议边界", "专有工具调用、图像 / 音频 / 视频、供应商扩展字段及完整流式事件转换未承诺支持。仅支持当前网关实现的文本聊天兼容路径。")
-                limitation("备份", "设置、路由、用量和网关 / 供应商凭据可导出为 PBKDF2-HMAC-SHA256（600,000 次）+ AES-256-GCM 加密文件；恢复具有口令校验、结构验证、Keychain 回滚和显式覆盖确认，恢复后不会自动启动网关。")
+                limitation("备份", "设置、路由、用量和网关 / 供应商凭据可导出为 PBKDF2-HMAC-SHA256（600,000 次）+ AES-256-GCM 加密文件；恢复先停止网关、将供应商凭据写入隔离的全新钥匙串命名空间，再原子替换配置，不重用旧 secretRef；失败时回滚新凭据，恢复后不会自动启动网关。口令/同快照网关密钥策略见确认页说明。")
                 limitation("运行环境", "网关在 iOS 应用进程内运行。系统可能挂起后台应用；本版本没有常驻后台服务保证。")
             }.padding(18)
         }

@@ -2,6 +2,39 @@ import XCTest
 @testable import AllInIOS
 
 final class ModelTests: XCTestCase {
+    func testAndroidCompatibleAPIKeyTransferRoundTripsSelectedProviderOnly() throws {
+        let original = try APIKeyAccountTransfer.export(providerID: "openai", providerName: "OpenAI",
+            keys: [("primary", "sk-test-primary-123", true), ("backup", "sk-test-backup-456", false)])
+        XCTAssertTrue(String(decoding: original, as: UTF8.self).contains("all-in-accounts"))
+        let parsed = try APIKeyAccountTransfer.parse(original, expectedProviderID: "openai")
+        XCTAssertEqual(parsed.map(\.label), ["primary", "backup"])
+        XCTAssertEqual(parsed.map(\.secret), ["sk-test-primary-123", "sk-test-backup-456"])
+        XCTAssertEqual(parsed.map(\.enabled), [true, false])
+        XCTAssertThrowsError(try APIKeyAccountTransfer.parse(original, expectedProviderID: "anthropic"))
+    }
+
+    func testTransferRejectsDuplicateJSONFieldsAndOAuthOnlyAccounts() throws {
+        let duplicate = Data(#"{"format":"all-in-accounts","format":"all-in-accounts","version":1,"providers":[]}"#.utf8)
+        XCTAssertThrowsError(try APIKeyAccountTransfer.parse(duplicate, expectedProviderID: "openai"))
+        let oauth = Data(#"{"format":"all-in-accounts","version":1,"providers":[{"id":"openai","accounts":[{"type":"oauth","refresh":"secret"}],"keys":[]}]}"#.utf8)
+        XCTAssertThrowsError(try APIKeyAccountTransfer.parse(oauth, expectedProviderID: "openai"))
+    }
+
+    func testUsageTokenTotalSaturatesInsteadOfOverflowing() {
+        var row = UsageRecord(model: "m", provider: "p", statusCode: 200, inputTokens: Int.max, outputTokens: 1)
+        XCTAssertEqual(row.safeTokenTotal, Int.max)
+        row.inputTokens = -10; row.outputTokens = 4
+        XCTAssertEqual(row.safeTokenTotal, 4)
+        XCTAssertEqual(UsageRecord.saturatedAdd(Int.max, 1), Int.max)
+    }
+
+    func testGatewayConfigClampsOutputBudgetsBelowContextWindow() throws {
+        let data = Data(#"{"maxContextTokens":1000,"reserveOutputTokens":2000,"maxOutputTokens":3000}"#.utf8)
+        let config = try JSONDecoder.allIn.decode(GatewayConfig.self, from: data)
+        XCTAssertEqual(config.reserveOutputTokens, 999)
+        XCTAssertEqual(config.maxOutputTokens, 999)
+    }
+
     func testEmptyStateDoesNotInventProvidersOrUsage() throws {
         let state = PersistentState()
         XCTAssertTrue(state.providers.isEmpty)

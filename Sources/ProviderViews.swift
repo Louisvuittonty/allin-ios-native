@@ -96,6 +96,13 @@ private struct ProviderCard: View {
                 Text(current.models.joined(separator: "  ·  "))
                     .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(3)
             }
+            Section("账户 JSON 迁移") {
+                NavigationLink {
+                    AccountTransferView(store: store, provider: current)
+                } label: {
+                    Label("选择性导入 / 导出 API Key 与账户", systemImage: "arrow.left.arrow.right.doc.on.clipboard")
+                }
+            }
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("账户").font(.subheadline.weight(.semibold))
@@ -145,6 +152,7 @@ struct ProviderEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: GatewayStore
     @State var provider: Provider
+    private let originalProvider: Provider
     let isNew: Bool
     @State private var apiKey = ""
     @State private var manualModel = ""
@@ -153,7 +161,7 @@ struct ProviderEditorView: View {
     @State private var confirmDelete = false
 
     init(store: GatewayStore, provider: Provider, isNew: Bool) {
-        self.store = store; _provider = State(initialValue: provider); self.isNew = isNew
+        self.store = store; self.originalProvider = provider; _provider = State(initialValue: provider); self.isNew = isNew
         let data = (try? JSONSerialization.data(withJSONObject: provider.defaultHeaders, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
         _headersJSON = State(initialValue: String(data: data, encoding: .utf8) ?? "{}")
     }
@@ -258,8 +266,9 @@ struct ProviderEditorView: View {
         var saved = provider
         saved.name = saved.name.trimmingCharacters(in: .whitespacesAndNewlines)
         saved.endpoint = saved.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let editedHeaders: [String: String]
         do {
-            saved.defaultHeaders = try parsedDefaultHeaders()
+            editedHeaders = try parsedDefaultHeaders()
         } catch let failure as GatewayFailure {
             self.error = failure.message; return
         } catch {
@@ -269,20 +278,40 @@ struct ProviderEditorView: View {
             guard let current = store.state.providers.first(where: { $0.id == provider.id }) else {
                 error = "供应商已被删除，无法保存；请取消并重新打开。"; return
             }
-            // Account changes made elsewhere must not be overwritten by this form's snapshot.
-            saved.accounts = current.accounts
+            // Apply only fields changed in this form; keep concurrent discovery/settings changes.
+            saved = current
+            if provider.name != originalProvider.name { saved.name = provider.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if provider.endpoint != originalProvider.endpoint { saved.endpoint = provider.endpoint.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if provider.protocolKind != originalProvider.protocolKind { saved.protocolKind = provider.protocolKind }
+            if provider.enabled != originalProvider.enabled { saved.enabled = provider.enabled }
+            if provider.models != originalProvider.models { saved.models = provider.models }
+            if editedHeaders != originalProvider.defaultHeaders { saved.defaultHeaders = editedHeaders }
+        } else {
+            saved.defaultHeaders = editedHeaders
         }
+        if isNew && saved.accounts.isEmpty { saved.accounts = [ProviderAccount(name: "API Key")] }
+        var stagedCredentialRef: String?
+        var previousCredentialRef: String?
         if !apiKey.isEmpty {
-            guard let original = provider.accounts.first,
-                  saved.accounts.contains(where: { $0.id == original.id && $0.secretRef == original.secretRef }) else {
-                error = "原账户已移除，请从账户页面重新配置凭据。"; return
+            guard !saved.accounts.isEmpty else {
+                self.error = "当前供应商没有可绑定密钥的账户。"; return
             }
-            guard SecretStore.shared.write(apiKey, for: "provider-secret-\(original.secretRef)") else {
-                error = "无法保存钥匙串凭据。配置未保存，请重试。"; return
+            previousCredentialRef = saved.accounts[0].secretRef
+            let newRef = "api-key-\(UUID().uuidString.lowercased())"
+            guard SecretStore.shared.write(apiKey, for: "provider-secret-\(newRef)") else {
+                self.error = "无法保存钥匙串凭据。配置未保存，请重试。"; return
             }
+            saved.accounts[0].secretRef = newRef
+            stagedCredentialRef = newRef
         }
-        if isNew { store.saveProvider(saved, apiKey: "") }
-        else { store.updateProvider(saved) }
+        do { try store.commitProvider(saved, allowCreate: isNew) }
+        catch {
+            if let stagedCredentialRef { _ = SecretStore.shared.delete("provider-secret-\(stagedCredentialRef)") }
+            self.error = "供应商未提交：\(error.localizedDescription)"; return
+        }
+        if let previousCredentialRef, previousCredentialRef != stagedCredentialRef {
+            _ = SecretStore.shared.delete("provider-secret-\(previousCredentialRef)")
+        }
         apiKey = ""
         dismiss()
     }
@@ -347,14 +376,35 @@ struct ProviderAccountEditor: View {
         } else { item = ProviderAccount(name: name) }
         item.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         item.enabled = enabled
+        var previousCredentialRef: String?
+        var stagedCredentialRef: String?
         if !key.isEmpty {
-            guard SecretStore.shared.write(key, for: "provider-secret-\(item.secretRef)") else {
+            previousCredentialRef = account?.secretRef
+            let newRef = "api-key-\(UUID().uuidString.lowercased())"
+            guard SecretStore.shared.write(key, for: "provider-secret-\(newRef)") else {
                 credentialError = "无法保存钥匙串凭据。账户未保存，请重试。"; return
+            }
+            item.secretRef = newRef
+            stagedCredentialRef = newRef
+        } else if enabled {
+            do {
+                guard let existing = try SecretStore.shared.readRequired("provider-secret-\(item.secretRef)"), !existing.isEmpty else {
+                    credentialError = "启用账户必须先配置可读取的 API Key。"; return
+                }
+            } catch {
+                credentialError = "钥匙串暂不可访问，未保存账户状态。"; return
             }
         }
         if let i = current.accounts.firstIndex(where: { $0.id == item.id }) { current.accounts[i] = item }
         else { current.accounts.append(item) }
-        store.updateProvider(current)
+        do { try store.commitProvider(current, allowCreate: false) }
+        catch {
+            if let stagedCredentialRef { _ = SecretStore.shared.delete("provider-secret-\(stagedCredentialRef)") }
+            credentialError = "账户未提交：\(error.localizedDescription)"; return
+        }
+        if let previousCredentialRef, previousCredentialRef != stagedCredentialRef {
+            _ = SecretStore.shared.delete("provider-secret-\(previousCredentialRef)")
+        }
         key = ""
         dismiss()
     }
@@ -364,9 +414,13 @@ struct ProviderAccountEditor: View {
               let existing = current.accounts.first(where: { $0.id == account.id }) else {
             credentialError = "供应商或账户已被移除；没有进行更改。"; return
         }
-        SecretStore.shared.delete("provider-secret-\(existing.secretRef)")
         current.accounts.removeAll { $0.id == existing.id }
-        store.updateProvider(current)
+        do { try store.commitProvider(current, allowCreate: false) }
+        catch { credentialError = "账户未删除：\(error.localizedDescription)"; return }
+        guard SecretStore.shared.delete("provider-secret-\(existing.secretRef)") else {
+            credentialError = "账户已从配置删除，但钥匙串清理未确认；网关不会再使用此密钥，请检查系统存储。"
+            return
+        }
         dismiss()
     }
 }
@@ -379,6 +433,7 @@ private struct ModelSyncPanel: View {
     @State private var isLoading = false
     @State private var message: String?
     @State private var testingModel: String?
+    @State private var pendingTestModel: String?
     @State private var testResult: String?
 
     private var filtered: [String] {
@@ -429,7 +484,7 @@ private struct ModelSyncPanel: View {
                         Text(model).font(.system(.caption2, design: .monospaced)).lineLimit(1)
                         Spacer(minLength: 4)
                         Button {
-                            Task { await testConnection(model) }
+                            pendingTestModel = model
                         } label: {
                             if testingModel == model { ProgressView().controlSize(.small) }
                             else { Label("测试", systemImage: "bolt.horizontal.circle") }
@@ -444,6 +499,19 @@ private struct ModelSyncPanel: View {
                 }
             }
         }.padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .confirmationDialog("实际生成测试", isPresented: Binding(
+                get: { pendingTestModel != nil },
+                set: { if !$0 { pendingTestModel = nil } }
+            ), titleVisibility: .visible) {
+                Button("发送一次测试请求", role: .destructive) {
+                    let model = pendingTestModel
+                    pendingTestModel = nil
+                    if let model { Task { await testConnection(model) } }
+                }
+                Button("取消", role: .cancel) { pendingTestModel = nil }
+            } message: {
+                Text("将向 \(latest.name) 的 \(pendingTestModel ?? "所选模型") 发送一次真实生成请求，可能产生费用或消耗额度。仅在你确认后发送；提示词固定且不会保存响应。")
+            }
     }
 
     @MainActor private func sync() async {
@@ -502,8 +570,14 @@ private struct ModelSyncPanel: View {
                 message = "响应不是可识别的 JSON 模型列表。"; return
             }
             let rows = root["data"] as? [[String: Any]] ?? root["models"] as? [[String: Any]] ?? []
-            let ids = Set(rows.compactMap { ($0["id"] as? String ?? $0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty })
+            guard rows.count <= 5000 else { message = "模型列表超过 5,000 项安全上限。"; return }
+            let ids = Set(rows.compactMap { row -> String? in
+                guard let raw = row["id"] as? String ?? row["name"] as? String else { return nil }
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty, value.utf8.count <= 512,
+                      !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+                return value
+            })
             guard !ids.isEmpty else { message = "响应中未发现模型 ID；现有列表未改变。"; return }
             candidates = ids.sorted(); message = "已读取 \(ids.count) 个候选；尚未自动加入。"
         } catch {
@@ -551,9 +625,36 @@ private struct ModelSyncPanel: View {
             let (stream, response) = try await session.bytes(for: request, delegate: NoRedirectDelegate())
             guard let http = response as? HTTPURLResponse else { testResult = "上游没有返回 HTTP 响应。"; return }
             guard (200..<300).contains(http.statusCode) else {
-                testResult = http.statusCode >= 300 && http.statusCode < 400
-                    ? "重定向已拒绝，凭据未转发。HTTP \(http.statusCode)"
-                    : "上游拒绝请求，HTTP \(http.statusCode)；不会自动重试。"
+                if (300..<400).contains(http.statusCode) {
+                    testResult = "重定向已拒绝，凭据未转发。HTTP \(http.statusCode)"; return
+                }
+                var errorData = Data()
+                do {
+                    for try await byte in stream {
+                        try Task.checkCancellation()
+                        if errorData.count >= 64 * 1024 { break }
+                        errorData.append(byte)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Preserve the HTTP failure even when its optional body is truncated.
+                }
+                if let envelope = (try? JSONSerialization.jsonObject(with: errorData)) as? [String: Any],
+                   let error = envelope["error"] as? [String: Any],
+                   let code = error["code"] as? String {
+                    switch code {
+                    case "context_length_exceeded": testResult = "上游上下文超限；服务商 tokenizer 与本机粗略估算不同。"
+                    case "model_not_found": testResult = "模型不存在，或当前账户无权访问。"
+                    case "insufficient_quota": testResult = "上游账户额度不足。"
+                    case "rate_limit_exceeded": testResult = "上游已限流；本次未重试。"
+                    default: testResult = "上游拒绝（HTTP \(http.statusCode)，代码 \(String(code.prefix(80)))）；未自动重试。"
+                    }
+                } else {
+                    testResult = http.statusCode >= 300 && http.statusCode < 400
+                        ? "重定向已拒绝，凭据未转发。HTTP \(http.statusCode)"
+                        : "上游拒绝请求，HTTP \(http.statusCode)；不会自动重试。"
+                }
                 return
             }
             guard let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),

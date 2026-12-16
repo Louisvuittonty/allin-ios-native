@@ -1,9 +1,82 @@
 import XCTest
 import Foundation
 import Network
+import Darwin
 @testable import AllInIOS
 
+private final class ListenerStartupProbe {
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var result: (Bool, String?)?
+
+    func complete(running: Bool, message: String?) {
+        lock.lock(); defer { lock.unlock() }
+        guard result == nil else { return }
+        result = (running, message)
+        semaphore.signal()
+    }
+
+    func wait(seconds: TimeInterval) -> (Bool, String?)? {
+        guard semaphore.wait(timeout: .now() + seconds) == .success else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return result
+    }
+}
+
 final class GatewayTests: XCTestCase {
+    func testSSECompletionMarkersAreProtocolSpecificAndHandleChunkBoundaries() {
+        var chat = SSECompletionTracker(protocolKind: .chat)
+        chat.consume(Data("data: {\"choices\":[]}\r\n\r\n".utf8))
+        XCTAssertFalse(chat.completed)
+        chat.consume(Data("data: [DO".utf8)); chat.consume(Data("NE]\r\n".utf8))
+        XCTAssertFalse(chat.completed)
+        chat.consume(Data("\r\n".utf8))
+        XCTAssertTrue(chat.completed)
+
+        var responses = SSECompletionTracker(protocolKind: .responses)
+        responses.consume(Data("data: {\"output_text\":\"event: response.completed\"}\r\n\r\n".utf8))
+        XCTAssertFalse(responses.completed)
+        responses.consume(Data("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n".utf8))
+        XCTAssertTrue(responses.completed)
+
+        var messages = SSECompletionTracker(protocolKind: .messages)
+        messages.consume(Data("event: content_block_stop\ndata: {\"type\":\"content_block_stop\"}\n\n".utf8))
+        XCTAssertFalse(messages.completed)
+        messages.consume(Data("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".utf8))
+        XCTAssertTrue(messages.completed)
+    }
+
+    func testRawSSEStreamCannotBeAssumedComplete() {
+        let samples: [(GatewayProtocol, String)] = [(.chat, "data: [DONE]"), (.responses, "event: response.completed"), (.messages, "event: message_stop")]
+        for (protocolKind, marker) in samples {
+            var tracker = SSECompletionTracker(protocolKind: protocolKind)
+            let raw = Data((marker + "\r\n").utf8)
+            tracker.consume(Data(raw.dropLast(2)))
+            XCTAssertFalse(tracker.completed)
+        }
+    }
+
+    func testSSECompletionRequiresTypedCompleteEventAndRejectsOverflow() {
+        var tracker = SSECompletionTracker(protocolKind: .responses)
+        tracker.consume(Data("event: response.completed\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}\n\n".utf8))
+        XCTAssertFalse(tracker.completed)
+
+        var overflow = SSECompletionTracker(protocolKind: .chat)
+        let huge = "data: " + String(repeating: "x", count: 5000) + " [DONE]"
+        overflow.consume(Data((huge + "\n\n").utf8))
+        XCTAssertFalse(overflow.completed)
+    }
+
+    func testUsageParsingMarksOnlyRealUpstreamTokenObservation() {
+        let observed = Data(#"{"usage":{"prompt_tokens":0,"completion_tokens":0}}"#.utf8)
+        XCTAssertTrue(GatewayRouter.tokenUsageObserved(observed))
+        XCTAssertEqual(GatewayRouter.usage(observed).0, 0)
+        let absent = Data(#"{"usage":{}}"#.utf8)
+        XCTAssertFalse(GatewayRouter.tokenUsageObserved(absent))
+        let invalid = Data(#"{"usage":{"prompt_tokens":-1,"completion_tokens":2}}"#.utf8)
+        XCTAssertFalse(GatewayRouter.tokenUsageObserved(invalid))
+    }
+
     func testIncrementalParserAndExactLength() throws {
         var parser = HTTPParser(maximumBodyBytes: 8)
         XCTAssertNil(try parser.append(Data("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:3425\r\nContent-Length: 2\r\n".utf8)))
@@ -69,6 +142,8 @@ final class GatewayTests: XCTestCase {
     }
     func testBasicThreeProtocolTextRequestsAndStrictUnsupportedFields() throws {
         let chat: [String: Any] = ["model": "m", "messages": [["role": "system", "content": "system"], ["role": "user", "content": "hello"]], "max_tokens": 64]
+        let completionVariant = try ProtocolBridge.request(["model": "m", "messages": [["role": "user", "content": "hello"]], "max_tokens": 64, "max_completion_tokens": 32], from: .chat, to: .messages)
+        XCTAssertEqual(completionVariant["max_tokens"] as? Int, 32)
         let messages = try ProtocolBridge.request(chat, from: .chat, to: .messages)
         XCTAssertEqual(messages["system"] as? String, "system")
         let responses = try ProtocolBridge.request(messages, from: .messages, to: .responses)
@@ -207,23 +282,14 @@ final class GatewayTests: XCTestCase {
         let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: ["p-secret": "fixture-upstream"])
         let server = try await gateway(config); defer { server.stop() }
         let port = try XCTUnwrap(server.boundPort)
-        let session = URLSession(configuration: .ephemeral)
-        let (bytes, _) = try await session.bytes(for: inferenceRequest(port, model: "p/m", stream: true))
-        let arrived = expectation(description: "first byte")
-        let disconnected = expectation(description: "upstream cancelled on downstream disconnect")
+        let disconnected = expectation(description: "upstream cancelled on downstream RST")
         upstream.onDisconnect = { disconnected.fulfill() }
-        let consumer = Task {
-            var first = true
-            do { for try await _ in bytes { if first { first = false; arrived.fulfill() } } } catch { }
-        }
-        await fulfillment(of: [arrived], timeout: 3)
+        let socket = try openStreamingSocket(port: port, model: "p/m")
         let limited = try await call(port, "/v1/chat/completions", body: ["model": "p/m", "messages": []])
         XCTAssertEqual(limited.1, 429)
-        consumer.cancel(); session.invalidateAndCancel()
-        // Keep the upstream socket open until the gateway tries to deliver another event. This
-        // makes downstream write failure (and upstream cancellation) observable without treating
-        // a legal request-side half-close as a client disconnect.
-        upstream.releaseStream()
+        var reset = linger(l_onoff: 1, l_linger: 0)
+        _ = withUnsafePointer(to: &reset) { setsockopt(socket, SOL_SOCKET, SO_LINGER, $0, socklen_t(MemoryLayout<linger>.size)) }
+        Darwin.close(socket) // force an unambiguous downstream TCP RST, not a legal upload half-close
         await fulfillment(of: [disconnected], timeout: 3)
         XCTAssertEqual(upstream.requestCount, 1)
     }
@@ -261,11 +327,65 @@ final class GatewayTests: XCTestCase {
             secrets: Dictionary(uniqueKeysWithValues: providers.map { ($0.accounts[0].secretRef, "fixture-upstream") }))
     }
     private func gateway(_ config: GatewayRuntimeConfig) async throws -> GatewayHTTPServer {
-        let ready = expectation(description: "gateway listener ready")
-        let server = try GatewayHTTPServer(port: 0, configuration: { config }, usage: { _ in }, status: { running, _ in if running { ready.fulfill() } })
-        try server.start(); await fulfillment(of: [ready], timeout: 3)
-        _ = try XCTUnwrap(server.boundPort); return server
+        let probe = ListenerStartupProbe()
+        let server = try GatewayHTTPServer(port: 0, configuration: { config }, usage: { _ in }, status: { running, message in
+            if running || message != nil { probe.complete(running: running, message: message) }
+        })
+        try server.start()
+        guard let result = probe.wait(seconds: 3) else {
+            server.stop()
+            throw GatewayFailure(500, "timed out waiting for gateway listener startup")
+        }
+        guard result.0 else {
+            server.stop()
+            throw GatewayFailure(500, "gateway listener failed: \(result.1 ?? "unknown listener error")")
+        }
+        guard let port = server.boundPort, port > 0 else {
+            server.stop()
+            throw GatewayFailure(500, "listener reported ready without a bound port")
+        }
+        return server
     }
+    private func openStreamingSocket(port: UInt16, model: String) throws -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw GatewayFailure(500, "test socket open failed") }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        _ = withUnsafePointer(to: &timeout) { setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, $0, socklen_t(MemoryLayout<timeval>.size)) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard connected == 0 else { Darwin.close(fd); throw GatewayFailure(500, "test socket connect failed") }
+        let body = try JSONSerialization.data(withJSONObject: ["model": model, "stream": true,
+            "messages": [["role": "user", "content": "fixture"]]])
+        let header = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer fixture-gateway\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\n\r\n"
+        var request = Data(header.utf8); request.append(body)
+        var sentTotal = 0
+        try request.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { throw GatewayFailure(500, "test socket request was empty") }
+            while sentTotal < raw.count {
+                let count = Darwin.send(fd, base.advanced(by: sentTotal), raw.count - sentTotal, 0)
+                guard count > 0 else { throw GatewayFailure(500, "test socket send failed") }
+                sentTotal += count
+            }
+        }
+        let expected = Data("data: {\"text\":\"first\"}\r\n\r\n".utf8)
+        var received = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
+        while received.range(of: expected) == nil {
+            let count = buffer.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+            }
+            guard count > 0 else { Darwin.close(fd); throw GatewayFailure(500, "test SSE did not arrive") }
+            received.append(contentsOf: buffer.prefix(count))
+            guard received.count < 64 * 1024 else { Darwin.close(fd); throw GatewayFailure(500, "test SSE response too large") }
+        }
+        return fd
+    }
+
     private func inferenceRequest(_ port: UInt16, model: String, stream: Bool) throws -> URLRequest {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!, timeoutInterval: 5)
         request.httpMethod = "POST"; request.setValue("Bearer fixture-gateway", forHTTPHeaderField: "Authorization")

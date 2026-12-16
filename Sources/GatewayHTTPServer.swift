@@ -11,6 +11,7 @@ struct GatewayRuntimeConfig {
 final class GatewayHTTPServer {
     let listener: NWListener
     let queue = DispatchQueue(label: "allin.gateway.listener", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<UInt8>()
     private let configuration: () async -> GatewayRuntimeConfig?
     private let usage: (UsageRecord) async -> Void
     private let status: (Bool, String?) -> Void
@@ -22,6 +23,7 @@ final class GatewayHTTPServer {
          usage: @escaping (UsageRecord) async -> Void, status: @escaping (Bool, String?) -> Void) throws {
         listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
         self.configuration = configuration; self.usage = usage; self.status = status
+        queue.setSpecific(key: queueKey, value: 1)
     }
 
     func start() throws {
@@ -38,8 +40,8 @@ final class GatewayHTTPServer {
             guard let self else { return }
             switch state {
             case .ready: self.status(true, nil)
-            case .failed:
-                self.closeClients(); self.status(false, "listener failed")
+            case .failed(let error):
+                self.closeClients(); self.status(false, "listener failed: \(error.localizedDescription)")
             case .cancelled: self.closeClients(); self.status(false, nil)
             default: break
             }
@@ -48,7 +50,10 @@ final class GatewayHTTPServer {
     }
     func stop() {
         listener.cancel()
-        queue.async { [weak self] in self?.closeClients() }
+        // Drain accepted connections before the owner starts a replacement listener.
+        // A queue-specific key avoids sync-to-self deadlock if stop is called by a callback.
+        if DispatchQueue.getSpecific(key: queueKey) != nil { closeClients() }
+        else { queue.sync { closeClients() } }
     }
     private func closeClients() {
         let current = Array(clients.values); clients.removeAll()
@@ -79,9 +84,9 @@ final class GatewayConnection {
             switch state {
             case .failed: self?.cancel()
             case .cancelled:
-                // NWConnection's cancelled state is terminal/local; it is not a reliable
-                // peer-disconnect signal. Receive EOF can be a legal HTTP request half-close.
-                break
+                // Idempotent local cancels are guarded by `closed`; if the peer initiated the
+                // terminal state, cancel the route task so a blocked upstream stream is released.
+                self?.cancel()
             default: break
             }
         }
@@ -95,6 +100,7 @@ final class GatewayConnection {
         connection.stateUpdateHandler = nil; connection.cancel(); onClose()
     }
     private func armDeadline(_ seconds: TimeInterval) {
+        guard !closed else { return }
         deadline?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.cancel() }
         deadline = item; queue.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -102,6 +108,7 @@ final class GatewayConnection {
     private func run() async {
         let writer = GatewayResponseWriter(connection: connection)
         var monitor: Task<Void, Never>?
+        defer { monitor?.cancel() }
         do {
             guard let config = await configuration() else { throw GatewayFailure(503, "gateway unavailable") }
             try Task.checkCancellation()
@@ -341,9 +348,14 @@ actor GatewayRouter {
     private func inference(_ request: IncomingRequest, inbound: GatewayProtocol, config: GatewayRuntimeConfig,
                            port: UInt16, cors: [String: String], writer: GatewayResponseWriter,
                            record: @escaping (UsageRecord) async -> Void) async throws {
-        let document = try GatewayJSONDocument(request.body)
+        let budget = try ContextBudget.apply(request.body, protocolKind: inbound, config: config.state.gateway)
+        let document = try GatewayJSONDocument(budget.body)
         let model = document.object["model"] as! String
         let streaming = try ProtocolBridge.stream(document.object)
+        var responseHeaders = cors.merging(budget.responseHeaders) { _, newValue in newValue }
+        if cors["Access-Control-Allow-Origin"] != nil, config.state.gateway.maxContextTokens > 0 {
+            responseHeaders["Access-Control-Expose-Headers"] = "X-AllIn-Context-Estimate, X-AllIn-Context-Dropped, X-AllIn-Context-Trimmed"
+        }
         let candidates = resolve(model, config: config)
         guard !candidates.isEmpty else { throw GatewayFailure(404, "model not found or no usable account") }
         var privacy = PrivacySession(settings: config.state.privacy)
@@ -380,23 +392,36 @@ actor GatewayRouter {
             defer { release(account: account.id, provider: candidate.provider.id) }
             do {
                 let outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
-                                                privacy: privacy, cors: cors, writer: writer)
+                                                privacy: privacy, cors: responseHeaders, writer: writer)
                 if Self.mayFailover(status: outcome.status, request: document.object), index + 1 < candidates.count {
+                    await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
+                        durationMs: Int(Date().timeIntervalSince(start) * 1000), note: "explicit upstream authorization/rate rejection; next route attempted",
+                        attemptNumber: index + 1, tokenUsageObserved: false, streamCompleted: false))
                     continue // Only explicit auth/rate rejection; never 5xx or an unknown network outcome.
                 }
                 let tokens = Self.usage(outcome.body)
+                var notes: [String] = []
+                if streaming { notes.append(outcome.streamCompleted == true ? "native stream protocol completion marker observed" : "stream ended without a recognized protocol completion marker") }
+                else if !Self.tokenUsageObserved(outcome.body) { notes.append("upstream token usage not observed") }
+                if index > 0 { notes.append("completed after route candidate \(index + 1)") }
+                if budget.droppedMessages > 0 { notes.append("context guard dropped \(budget.droppedMessages) old messages; estimated input \(budget.inputTokenEstimate) tokens") }
                 await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
                     inputTokens: tokens.0, outputTokens: tokens.1, durationMs: Int(Date().timeIntervalSince(start) * 1000),
-                    note: streaming ? "native stream; token usage not observed" : ""))
+                    note: notes.joined(separator: "; "), attemptNumber: index + 1,
+                    tokenUsageObserved: Self.tokenUsageObserved(outcome.body),
+                    streamCompleted: streaming ? outcome.streamCompleted : nil,
+                    timeToFirstByteMs: outcome.timeToFirstByteMs))
                 if !(200..<300).contains(outcome.status) {
                     let status = (300..<400).contains(outcome.status) ? 502 : outcome.status
-                    try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: cors)
+                    try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: responseHeaders)
                 }
                 return
             } catch {
                 await record(UsageRecord(model: model, provider: candidate.provider.name,
                     statusCode: Task.isCancelled ? 499 : 502, durationMs: Int(Date().timeIntervalSince(start) * 1000),
-                    note: "upstream outcome unknown or interrupted; not replayed"))
+                    note: "upstream outcome unknown or interrupted; not replayed", attemptNumber: index + 1,
+                    tokenUsageObserved: false, streamCompleted: streaming ? false : nil,
+                    timeToFirstByteMs: nil))
                 // Crossing this boundary means a request may have executed, even if no headers arrived.
                 // Do not classify DNS, connection resets, timeouts or 5xx as permission to replay.
                 if Task.isCancelled { throw CancellationError() }
@@ -432,27 +457,56 @@ actor GatewayRouter {
         let output = (try? ProtocolBridge.integer(usage["completion_tokens"] ?? usage["output_tokens"])) ?? 0
         return (input, output)
     }
-    private struct Outcome { let status: Int; let body: Data }
+    static func tokenUsageObserved(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usage = object["usage"] as? [String: Any],
+              let input = usage["prompt_tokens"] ?? usage["input_tokens"],
+              let output = usage["completion_tokens"] ?? usage["output_tokens"],
+              let inputCount = try? ProtocolBridge.integer(input),
+              let outputCount = try? ProtocolBridge.integer(output) else { return false }
+        return inputCount >= 0 && outputCount >= 0
+    }
+
+    private struct Outcome {
+        let status: Int
+        let body: Data
+        let timeToFirstByteMs: Int?
+        let streamCompleted: Bool?
+    }
     private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
                          privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter) async throws -> Outcome {
         let transport = GatewayTransport()
         defer { transport.cancel() }
+        let upstreamStarted = Date()
+        var firstByteMs: Int?
         let headers = try await transport.open(request)
-        guard (200..<300).contains(headers.status) else { return Outcome(status: headers.status, body: Data()) }
+        guard (200..<300).contains(headers.status) else {
+            return Outcome(status: headers.status, body: Data(), timeToFirstByteMs: nil, streamCompleted: nil)
+        }
         if streaming {
             guard inbound == outbound, privacy.hitCount == 0, headers.contentType == "text/event-stream" else {
                 throw GatewayFailure(502, "upstream did not return a supported native event stream")
             }
+            var tracker = SSECompletionTracker(protocolKind: outbound)
             try await writer.head(status: headers.status, type: "text/event-stream", headers: cors, length: nil)
-            while let chunk = try await transport.next() { try await writer.body(chunk) }
+            while let chunk = try await transport.next() {
+                if firstByteMs == nil { firstByteMs = Int(Date().timeIntervalSince(upstreamStarted) * 1000) }
+                tracker.consume(chunk)
+                try await writer.body(chunk)
+            }
+            guard tracker.completed else {
+                throw GatewayFailure(502, "upstream stream ended without a protocol completion event")
+            }
             try await writer.finish()
-            return Outcome(status: headers.status, body: Data())
+            return Outcome(status: headers.status, body: Data(), timeToFirstByteMs: firstByteMs,
+                           streamCompleted: true)
         }
         guard headers.contentType == "application/json" || headers.contentType.hasSuffix("+json") else {
             throw GatewayFailure(502, "upstream did not return JSON")
         }
         var collected = Data()
         while let chunk = try await transport.next() {
+            if firstByteMs == nil { firstByteMs = Int(Date().timeIntervalSince(upstreamStarted) * 1000) }
             guard chunk.count <= HTTPParser.hardBodyLimit - collected.count else { throw GatewayFailure(502, "upstream response exceeds limit") }
             collected.append(chunk)
         }
@@ -461,7 +515,7 @@ actor GatewayRouter {
         collected = try ProtocolBridge.response(collected, from: outbound, to: inbound)
         try await writer.head(status: headers.status, type: "application/json; charset=utf-8", headers: cors, length: collected.count)
         try await writer.body(collected)
-        return Outcome(status: headers.status, body: collected)
+        return Outcome(status: headers.status, body: collected, timeToFirstByteMs: firstByteMs, streamCompleted: nil)
     }
 }
 

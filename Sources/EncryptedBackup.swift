@@ -70,6 +70,7 @@ enum EncryptedBackup {
     static func open(_ data: Data, passphrase: String) throws -> EncryptedBackupPayload {
         try validate(passphrase)
         guard data.count <= maximumBytes else { throw BackupError.tooLarge }
+        try validateJSON(data)
         guard let envelope = try? JSONDecoder.allIn.decode(Envelope.self, from: data) else {
             throw BackupError.malformed
         }
@@ -83,9 +84,17 @@ enum EncryptedBackup {
             let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: envelope.ciphertext, tag: envelope.tag)
             let plaintext = try AES.GCM.open(box, using: key, authenticating: aad)
             guard plaintext.count <= maximumBytes else { throw BackupError.tooLarge }
+            try Self.validateJSON(plaintext)
             return try JSONDecoder.allIn.decode(EncryptedBackupPayload.self, from: plaintext)
         } catch let error as BackupError { throw error }
         catch { throw BackupError.authenticationFailed }
+    }
+
+    private static func validateJSON(_ data: Data) throws {
+        var scanner = GatewayJSONScanner(bytes: Array(data), maximumFields: 1_000_000)
+        try scanner.value(depth: 0)
+        scanner.whitespace()
+        guard scanner.index == data.count else { throw BackupError.malformed }
     }
 
     private static func validate(_ passphrase: String) throws {

@@ -146,3 +146,81 @@ final class GatewayTransport: NSObject, URLSessionDataDelegate {
         else { urlSession?.finishTasksAndInvalidate() }
     }
 }
+
+/// Diagnostic-only SSE parser. Never rewrites bytes, and never dispatches a partial event at EOF.
+struct SSECompletionTracker {
+    private let protocolKind: GatewayProtocol
+    private static let maximumLineBytes = 4096
+    private static let maximumEventBytes = 64 * 1024
+    private var line = [UInt8]()
+    private var lineOverflow = false
+    private var eventOverflow = false
+    private var eventName = ""
+    private var eventData = Data()
+    private var hasData = false
+    private var skipLF = false
+    private var failed = false
+    private(set) var completed = false
+
+    init(protocolKind: GatewayProtocol) { self.protocolKind = protocolKind }
+
+    mutating func consume(_ chunk: Data) {
+        for byte in chunk {
+            if byte == 10 && skipLF { skipLF = false; continue }
+            skipLF = false
+            if byte == 10 || byte == 13 {
+                inspectLine()
+                line.removeAll(keepingCapacity: true); lineOverflow = false
+                skipLF = byte == 13
+            } else if line.count < Self.maximumLineBytes {
+                line.append(byte)
+            } else { lineOverflow = true }
+        }
+    }
+
+    private mutating func inspectLine() {
+        guard !lineOverflow else { eventOverflow = true; return }
+        if line.isEmpty { inspectEvent(); return }
+        guard line.first != 58 else { return } // SSE comment
+        guard let text = String(bytes: line, encoding: .utf8) else { eventOverflow = true; return }
+        let split = text.firstIndex(of: ":") ?? text.endIndex
+        let field = text[..<split]
+        var value = split == text.endIndex ? text[split...] : text[text.index(after: split)...]
+        if value.first == " " { value = value.dropFirst() }
+        if field == "event" { eventName = String(value) }
+        if field == "data" {
+            let bytes = Data(value.utf8)
+            guard bytes.count < Self.maximumEventBytes - eventData.count else { eventOverflow = true; return }
+            eventData.append(bytes); eventData.append(10); hasData = true
+        }
+    }
+
+    private mutating func inspectEvent() {
+        defer {
+            eventName = ""; eventData.removeAll(keepingCapacity: true)
+            hasData = false; eventOverflow = false
+        }
+        guard !eventOverflow, hasData else { return }
+        eventData.removeLast() // SSE joins data fields with LF, excluding the final LF.
+        if protocolKind == .chat {
+            if !failed && eventData == Data("[DONE]".utf8) { completed = true }
+            return
+        }
+        guard let object = (try? JSONSerialization.jsonObject(with: eventData)) as? [String: Any],
+              let type = object["type"] as? String else { return }
+        if ["response.failed", "response.incomplete", "error"].contains(eventName) ||
+            ["response.failed", "response.incomplete", "error"].contains(type) {
+            failed = true; completed = false; return
+        }
+        guard !failed else { return }
+        switch protocolKind {
+        case .responses:
+            let response = object["response"] as? [String: Any]
+            if eventName == "response.completed", type == "response.completed",
+               response?["status"] as? String == "completed" { completed = true }
+        case .messages:
+            if eventName == "message_stop", type == "message_stop" { completed = true }
+        case .chat: break
+        }
+    }
+}

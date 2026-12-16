@@ -14,24 +14,43 @@ struct GovernanceView: View {
     @State private var confirmClear = false
     @State private var exportURL: URL?
     @State private var exportError: String?
+    @State private var selectedDays = 30
+    @State private var selectedProvider = "全部"
 
+    private var providerOptions: [String] { ["全部"] + Set(store.state.usage.map(\.provider)).sorted() }
+    private var filteredRows: [UsageRecord] {
+        let cutoff = selectedDays == 0 ? nil : Calendar.current.date(byAdding: .day, value: -selectedDays, to: Date())
+        return store.state.usage.filter { row in
+            (cutoff == nil || row.time >= cutoff!) && (selectedProvider == "全部" || row.provider == selectedProvider)
+        }.sorted { $0.time > $1.time }
+    }
     private var daily: [DailyUsage] {
-        let grouped = Dictionary(grouping: store.state.usage) { Calendar.current.startOfDay(for: $0.time) }
+        let grouped = Dictionary(grouping: filteredRows) { Calendar.current.startOfDay(for: $0.time) }
         return grouped.map { day, rows in
             DailyUsage(date: day, requests: rows.count,
-                       tokens: rows.reduce(0) { $0 + $1.inputTokens + $1.outputTokens })
+                       tokens: rows.reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) })
         }.sorted { $0.date < $1.date }
     }
-    private var successful: Int { store.state.usage.filter { (200..<400).contains($0.statusCode) }.count }
-    private var failures: Int { store.state.usage.filter { $0.statusCode >= 400 }.count }
+    private var successful: Int { filteredRows.filter { (200..<400).contains($0.statusCode) }.count }
+    private var failures: Int { filteredRows.filter { $0.statusCode >= 400 }.count }
+    private var filteredTokens: Int { filteredRows.reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) } }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 17) {
                 SectionHeading(title: "用量与治理", subtitle: "仅展示此设备网关实际保存的记录")
                 HStack(spacing: 12) {
-                    MetricTile(title: "请求记录", value: formatCount(store.state.usage.count), symbol: "arrow.left.arrow.right", tint: .indigo)
-                    MetricTile(title: "Token 合计", value: formatCount(store.totalTokens), symbol: "number", tint: .purple)
+                    Picker("时间", selection: $selectedDays) {
+                        Text("7 天").tag(7); Text("30 天").tag(30); Text("90 天").tag(90); Text("全部").tag(0)
+                    }.pickerStyle(.menu)
+                    Picker("供应商", selection: $selectedProvider) {
+                        ForEach(providerOptions, id: \.self) { Text($0).tag($0) }
+                    }.pickerStyle(.menu)
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 12) {
+                    MetricTile(title: "请求记录", value: formatCount(filteredRows.count), symbol: "arrow.left.arrow.right", tint: .indigo)
+                    MetricTile(title: "Token 合计", value: formatCount(filteredTokens), symbol: "number", tint: .purple)
                 }
                 HStack(spacing: 12) {
                     MetricTile(title: "成功响应", value: formatCount(successful), symbol: "checkmark.circle", tint: .green)
@@ -61,16 +80,61 @@ struct GovernanceView: View {
                     }
                 }.glassCard()
 
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionHeading(title: "请求明细", subtitle: "最多显示最新 50 条；不会记录提示词或 API Key")
+                    if filteredRows.isEmpty {
+                        Text("当前筛选条件下没有请求记录。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(filteredRows.prefix(50))) { row in
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(row.provider) · \(row.model)")
+                                        .font(.subheadline.weight(.medium)).lineLimit(2)
+                                    Text(row.time.formatted(date: .numeric, time: .shortened))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if !row.note.isEmpty {
+                                        Text(row.note).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+                                    }
+                                    Text(row.tokenUsageObserved == true ? "输入 \(row.inputTokens) · 输出 \(row.outputTokens)" : "Token 用量未观测")
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                    if let attempt = row.attemptNumber {
+                                        Text("路由尝试 #\(attempt)").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    if let ttft = row.timeToFirstByteMs {
+                                        Text("首字节 \(ttft) ms").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    if let streamCompleted = row.streamCompleted {
+                                        Text(streamCompleted ? "流式完成" : "流式中断").font(.caption2)
+                                            .foregroundStyle(streamCompleted ? .green : .orange)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Text(String(row.statusCode)).font(.system(.caption, design: .monospaced).weight(.bold))
+                                        .foregroundStyle((200..<400).contains(row.statusCode) ? .green : .orange)
+                                    Text("\(row.durationMs) ms").font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            if row.id != filteredRows.prefix(50).last?.id { Divider() }
+                        }
+                    }
+                }.glassCard()
+
                 VStack(alignment: .leading, spacing: 12) {
-                    SectionHeading(title: "记录管理", subtitle: "CSV 导出使用网关本地 usage 数据")
+                    SectionHeading(title: "记录管理", subtitle: "CSV 支持当前筛选或全部历史")
                     Button {
                         exportError = nil
-                        exportURL = store.exportCSV()
+                        exportURL = store.exportCSV(records: filteredRows)
                         if exportURL == nil { exportError = "CSV 生成失败，请重试。" }
                     } label: {
-                        Label("准备导出 CSV", systemImage: "doc.badge.arrow.up")
+                        Label("准备导出当前筛选 CSV", systemImage: "doc.badge.arrow.up")
                             .frame(maxWidth: .infinity).padding(.vertical, 4)
                     }.buttonStyle(.borderedProminent)
+                    if selectedDays != 0 || selectedProvider != "全部" {
+                        Button("准备导出全部历史 CSV") { exportURL = store.exportCSV() }
+                            .font(.footnote)
+                    }
                     if let url = exportURL {
                         ShareLink(item: url, subject: Text("All In 用量 CSV"), preview: SharePreview("All In 用量记录")) {
                             Label("分享已生成的 CSV", systemImage: "square.and.arrow.up")
@@ -123,13 +187,11 @@ struct PrivacyView: View {
     private var preview: String {
         guard !sample.isEmpty else { return "" }
         do {
-            if !store.state.privacy.enabled { return sample }
             try PrivacySession.validate(settings)
-            var session = PrivacySession(settings: settings)
-            var output = try session.redactText(sample)
-            for token in session.replacements.keys {
-                output = output.replacingOccurrences(of: token, with: "[redacted]")
-            }
+            if !settings.enabled { return sample }
+            var activeSession = PrivacySession(settings: settings)
+            var output = try activeSession.redactText(sample)
+            for token in activeSession.replacements.keys { output = output.replacingOccurrences(of: token, with: "[redacted]") }
             return output
         } catch {
             return "隐私规则无效：\(error.localizedDescription)"

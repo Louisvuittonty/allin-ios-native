@@ -71,8 +71,16 @@ struct ProtocolBridge {
         common.temperature = try number(body["temperature"]); common.topP = try number(body["top_p"])
         switch from {
         case .chat, .messages:
-            try keys(body, from == .chat ? ["model", "messages", "stream", "max_tokens", "temperature", "top_p", "stop"] :
-                ["model", "messages", "system", "stream", "max_tokens", "temperature", "top_p", "stop_sequences"])
+            if from == .chat {
+                try keys(body, ["model", "messages", "stream", "max_tokens", "max_completion_tokens", "temperature", "top_p", "stop"])
+                common.maximum = try integer(body["max_tokens"])
+                if let completion = try integer(body["max_completion_tokens"]) {
+                    common.maximum = min(common.maximum ?? completion, completion)
+                }
+            } else {
+                try keys(body, ["model", "messages", "system", "stream", "max_tokens", "temperature", "top_p", "stop_sequences"])
+                common.maximum = try integer(body["max_tokens"])
+            }
             guard let messages = body["messages"] as? [[String: Any]], !messages.isEmpty else { throw GatewayFailure(422, "messages required") }
             if let system = body["system"] { common.system = try text(system, blockType: "text") }
             for (index, message) in messages.enumerated() {
@@ -85,7 +93,6 @@ struct ProtocolBridge {
                     common.turns.append(Turn(role: role, text: content))
                 }
             }
-            common.maximum = try integer(body["max_tokens"])
             if let stop = body[from == .chat ? "stop" : "stop_sequences"] {
                 if let text = stop as? String, from == .chat { common.stop = [text] }
                 else if let values = stop as? [String] { common.stop = values }
