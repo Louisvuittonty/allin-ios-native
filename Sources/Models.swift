@@ -1,0 +1,125 @@
+import Foundation
+
+struct GatewayConfig: Codable {
+    var port: Int = 3425
+    var enabled: Bool = true
+    var maxRequestBytes: Int = 8 * 1024 * 1024
+    var timeoutSeconds: Int = 120
+    var requestsPerMinute: Int = 0
+    var maxConcurrentRequests: Int = 16
+    var allowBareModelNames: Bool = false
+}
+
+enum ProviderProtocol: String, Codable, CaseIterable, Identifiable {
+    case openAI = "OpenAI-compatible"
+    case responses = "OpenAI Responses"
+    case anthropic = "Anthropic Messages"
+    var id: String { rawValue }
+}
+
+struct ProviderAccount: Codable, Identifiable, Hashable {
+    var id: String = UUID().uuidString
+    var name: String = "Account 1"
+    var enabled: Bool = true
+    var weight: Int = 1
+    var secretRef: String = UUID().uuidString
+    var requestCount: Int = 0
+    var failureCount: Int = 0
+    var coolDownUntil: Date? = nil
+}
+
+struct Provider: Codable, Identifiable, Hashable {
+    var id: String = UUID().uuidString.lowercased()
+    var name: String
+    var endpoint: String
+    var protocolKind: ProviderProtocol = .openAI
+    var models: [String] = []
+    var enabled: Bool = true
+    var accounts: [ProviderAccount] = []
+    var defaultHeaders: [String: String] = [:]
+}
+
+enum RouteStrategy: String, Codable, CaseIterable, Identifiable {
+    case failover = "顺序主备"
+    case roundRobin = "轮询均摊"
+    case leastLoad = "低负载优先"
+    case manual = "手动指定"
+    var id: String { rawValue }
+}
+
+struct RouteMember: Codable, Identifiable, Hashable {
+    var id: String = UUID().uuidString
+    var providerID: String
+    var model: String
+    var enabled: Bool = true
+}
+
+struct RouteGroup: Codable, Identifiable, Hashable {
+    var id: String = UUID().uuidString.lowercased()
+    var name: String
+    var enabled: Bool = true
+    var strategy: RouteStrategy = .failover
+    var members: [RouteMember] = []
+}
+
+struct PrivacySettings: Codable {
+    var enabled: Bool = true
+    var maskKeys: Bool = true
+    var maskEmails: Bool = true
+    var maskPhones: Bool = true
+    var customPatterns: [String] = []
+}
+
+struct UsageRecord: Codable, Identifiable {
+    var id: String = UUID().uuidString
+    var time: Date = Date()
+    var model: String
+    var provider: String
+    var statusCode: Int
+    var inputTokens: Int = 0
+    var outputTokens: Int = 0
+    var durationMs: Int = 0
+    var note: String = ""
+}
+
+struct PersistentState: Codable {
+    var gateway = GatewayConfig()
+    var providers: [Provider] = []
+    var groups: [RouteGroup] = []
+    var privacy = PrivacySettings()
+    var usage: [UsageRecord] = []
+    var logLines: [String] = []
+}
+
+enum BuiltInProvider: String, CaseIterable, Identifiable {
+    case workbuddy = "WorkBuddy AI"
+    case deepseek = "DeepSeek"
+    case siliconFlow = "SiliconFlow"
+    case openAI = "OpenAI"
+    case anthropic = "Anthropic"
+    case openRouter = "OpenRouter"
+    case hunyuan = "Tencent Hunyuan"
+    case minimax = "MiniMax"
+    var id: String { rawValue }
+    var endpoint: String {
+        switch self {
+        case .workbuddy: return "https://www.workbuddy.ai/v2"
+        case .deepseek: return "https://api.deepseek.com/v1"
+        case .siliconFlow: return "https://api.siliconflow.cn/v1"
+        case .openAI: return "https://api.openai.com/v1"
+        case .anthropic: return "https://api.anthropic.com/v1"
+        case .openRouter: return "https://openrouter.ai/api/v1"
+        case .hunyuan: return "https://api.hunyuan.cloud.tencent.com/v1"
+        case .minimax: return "https://api.minimaxi.com/v1"
+        }
+    }
+    var protocolKind: ProviderProtocol { self == .anthropic ? .anthropic : .openAI }
+}
+
+enum LocalPaths {
+    static var support: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AllIn", isDirectory: true)
+    }
+    static var state: URL { support.appendingPathComponent("state.json") }
+}

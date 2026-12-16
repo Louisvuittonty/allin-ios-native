@@ -1,0 +1,38 @@
+name: AllInIOS Native CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-and-test:
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 27
+        run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate --spec project.yml
+      - name: Build iOS Simulator app
+        run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Run unit tests
+        run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' CODE_SIGNING_ALLOWED=NO test
+      - name: Build unsigned device archive
+        run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/AllIn.xcarchive" CODE_SIGNING_ALLOWED=NO archive
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/export/Payload"
+          cp -R "$RUNNER_TEMP/AllIn.xcarchive/Products/Applications/AllIn.app" "$RUNNER_TEMP/export/Payload/"
+          (cd "$RUNNER_TEMP/export" && zip -qr "$RUNNER_TEMP/AllIn_iOS_unsigned.ipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AllIn-iOS-unsigned
+          path: ${{ runner.temp }}/AllIn_iOS_unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

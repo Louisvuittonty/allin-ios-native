@@ -1,0 +1,511 @@
+import Foundation
+import Network
+
+struct GatewayRuntimeConfig {
+    let state: PersistentState
+    let gatewayKey: String
+    let secrets: [String: String]
+}
+
+/// Foreground-only HTTP/1.1 listener. All accepted sockets, including slow readers, are capped.
+final class GatewayHTTPServer {
+    let listener: NWListener
+    let queue = DispatchQueue(label: "allin.gateway.listener", qos: .userInitiated)
+    private let configuration: () async -> GatewayRuntimeConfig?
+    private let usage: (UsageRecord) async -> Void
+    private let status: (Bool, String?) -> Void
+    private let router = GatewayRouter()
+    private var clients: [UUID: GatewayConnection] = [:] // listener queue only
+    var boundPort: UInt16? { listener.port?.rawValue }
+
+    init(port: UInt16, configuration: @escaping () async -> GatewayRuntimeConfig?,
+         usage: @escaping (UsageRecord) async -> Void, status: @escaping (Bool, String?) -> Void) throws {
+        listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
+        self.configuration = configuration; self.usage = usage; self.status = status
+    }
+
+    func start() throws {
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self, self.clients.count < 64 else { connection.cancel(); return }
+            let id = UUID()
+            let client = GatewayConnection(connection: connection, queue: self.queue,
+                configuration: self.configuration, router: self.router, usage: self.usage,
+                port: self.listener.port?.rawValue ?? 0,
+                onClose: { [weak self] in self?.clients.removeValue(forKey: id) })
+            self.clients[id] = client; client.start()
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready: self.status(true, nil)
+            case .failed:
+                self.closeClients(); self.status(false, "listener failed")
+            case .cancelled: self.closeClients(); self.status(false, nil)
+            default: break
+            }
+        }
+        listener.start(queue: queue)
+    }
+    func stop() {
+        listener.cancel()
+        queue.async { [weak self] in self?.closeClients() }
+    }
+    private func closeClients() {
+        let current = Array(clients.values); clients.removeAll()
+        current.forEach { $0.cancel() }
+    }
+}
+
+final class GatewayConnection {
+    let connection: NWConnection
+    let queue: DispatchQueue
+    private let configuration: () async -> GatewayRuntimeConfig?
+    private let router: GatewayRouter
+    private let usage: (UsageRecord) async -> Void
+    private let port: UInt16
+    private let onClose: () -> Void
+    private var work: Task<Void, Never>?
+    private var deadline: DispatchWorkItem?
+    private var closed = false // listener queue only
+
+    init(connection: NWConnection, queue: DispatchQueue,
+         configuration: @escaping () async -> GatewayRuntimeConfig?, router: GatewayRouter,
+         usage: @escaping (UsageRecord) async -> Void, port: UInt16, onClose: @escaping () -> Void) {
+        self.connection = connection; self.queue = queue; self.configuration = configuration
+        self.router = router; self.usage = usage; self.port = port; self.onClose = onClose
+    }
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state { case .failed, .cancelled: self?.cancel(); default: break }
+        }
+        connection.start(queue: queue)
+        armDeadline(15)
+        work = Task { await run() }
+    }
+    func cancel() {
+        guard !closed else { return }; closed = true
+        deadline?.cancel(); deadline = nil; work?.cancel(); work = nil
+        connection.stateUpdateHandler = nil; connection.cancel(); onClose()
+    }
+    private func armDeadline(_ seconds: TimeInterval) {
+        deadline?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.cancel() }
+        deadline = item; queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+    private func run() async {
+        let writer = GatewayResponseWriter(connection: connection)
+        do {
+            guard let config = await configuration() else { throw GatewayFailure(503, "gateway unavailable") }
+            try Task.checkCancellation()
+            var parser = HTTPParser(maximumBodyBytes: config.state.gateway.maxRequestBytes)
+            var incoming: IncomingRequest?
+            while incoming == nil {
+                let (data, end) = try await receive()
+                incoming = try parser.append(data, endOfStream: end) { metadata in
+                    try GatewayIngressPolicy.authorize(metadata, config: config, port: self.port)
+                }
+            }
+            guard let request = incoming else { throw GatewayFailure(400, "missing request") }
+            let seconds = TimeInterval(max(5, min(600, config.state.gateway.timeoutSeconds)))
+            await withCheckedContinuation { continuation in
+                queue.async { self.armDeadline(seconds); continuation.resume() }
+            }
+            // FIN, RST, or further upload bytes aborts the in-flight upstream task. Half-closed
+            // request sockets are deliberately unsupported; normal HTTP SDKs do not half-close.
+            let monitor = Task {
+                do {
+                    let (extra, ended) = try await self.receive()
+                    if ended || !extra.isEmpty { self.queue.async { self.cancel() } }
+                } catch { self.queue.async { self.cancel() } }
+            }
+            defer { monitor.cancel() }
+            try await router.handle(request, config: config, port: port, writer: writer, record: usage)
+        } catch {
+            if !writer.started && !Task.isCancelled {
+                let failure = error as? GatewayFailure ?? GatewayFailure(502, "upstream outcome unknown; request was not replayed")
+                try? await writer.json(["error": ["message": failure.message, "type": "gateway_error"]], status: failure.status)
+            }
+            // Once headers are written, abort without a terminating chunk. Never report a truncated stream as complete.
+        }
+        queue.async { self.cancel() }
+    }
+    func receive() async throws -> (Data, Bool) {
+        try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { data, _, end, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: (data ?? Data(), end)) }
+                }
+            }
+        }, onCancel: { self.connection.cancel() })
+    }
+}
+
+final class GatewayResponseWriter {
+    let connection: NWConnection
+    private(set) var started = false
+    private var chunked = false
+    init(connection: NWConnection) { self.connection = connection }
+
+    func head(status: Int, type: String, headers: [String: String] = [:], length: Int?) async throws {
+        guard !started else { throw GatewayFailure(500, "response already started") }
+        started = true; chunked = length == nil
+        var text = "HTTP/1.1 \(status) \(Self.reason(status))\r\nContent-Type: \(type)\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        text += length.map { "Content-Length: \($0)\r\n" } ?? "Transfer-Encoding: chunked\r\n"
+        for (key, value) in headers.sorted(by: { $0.key < $1.key }) {
+            guard HTTPParser.validHeaderName(key), value.utf8.allSatisfy({ (32...126).contains($0) }) else { throw GatewayFailure(500, "invalid response header") }
+            text += "\(key): \(value)\r\n"
+        }
+        text += "\r\n"; try await write(Data(text.utf8))
+    }
+    func body(_ data: Data) async throws {
+        guard !data.isEmpty else { return }
+        var offset = 0
+        while offset < data.count {
+            let end = min(data.count, offset + 16 * 1024)
+            let payload = data.subdata(in: offset..<end)
+            if chunked {
+                var frame = Data((String(payload.count, radix: 16) + "\r\n").utf8)
+                frame.append(payload); frame.append(Data("\r\n".utf8)); try await write(frame)
+            } else { try await write(payload) }
+            offset = end
+        }
+    }
+    func finish() async throws { if chunked { try await write(Data("0\r\n\r\n".utf8)) } }
+    func json(_ value: Any, status: Int = 200, headers: [String: String] = [:]) async throws {
+        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+        try await head(status: status, type: "application/json; charset=utf-8", headers: headers, length: data.count)
+        try await body(data)
+    }
+    private func write(_ data: Data) async throws {
+        try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                connection.send(content: data, completion: .contentProcessed { error in
+                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+                })
+            }
+        }, onCancel: { self.connection.cancel() })
+    }
+    static func reason(_ status: Int) -> String {
+        switch status {
+        case 200: return "OK"; case 204: return "No Content"; case 400: return "Bad Request"
+        case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found"
+        case 405: return "Method Not Allowed"; case 411: return "Length Required"; case 413: return "Payload Too Large"
+        case 417: return "Expectation Failed"; case 422: return "Unprocessable Content"
+        case 429: return "Too Many Requests"; case 431: return "Request Header Fields Too Large"
+        case 503: return "Service Unavailable"; default: return "Bad Gateway"
+        }
+    }
+}
+
+struct ResolvedTarget { let provider: Provider; let model: String }
+
+/// Actor isolation covers admission, account selection, and load counters across suspended I/O.
+actor GatewayRouter {
+    private var nextIndex: [String: Int] = [:]
+    private var accountLoad: [String: Int] = [:]
+    private var providerLoad: [String: Int] = [:]
+    private var active = 0
+    private var arrivals: [TimeInterval] = []
+
+    func usableAccounts(_ provider: Provider, config: GatewayRuntimeConfig) -> [ProviderAccount] {
+        provider.accounts.filter {
+            $0.enabled && $0.weight > 0 && ($0.coolDownUntil ?? .distantPast) <= Date() &&
+            !(config.secrets[$0.secretRef] ?? "").isEmpty
+        }
+    }
+    func resolve(_ model: String, config: GatewayRuntimeConfig) -> [ResolvedTarget] {
+        let state = config.state
+        func target(_ member: RouteMember) -> ResolvedTarget? {
+            guard member.enabled, let p = state.providers.first(where: { $0.id == member.providerID }),
+                  p.enabled, p.models.contains(member.model), !usableAccounts(p, config: config).isEmpty else { return nil }
+            return ResolvedTarget(provider: p, model: member.model)
+        }
+        if model.hasPrefix("group/") {
+            guard let group = state.groups.first(where: { $0.id == String(model.dropFirst(6)) && $0.enabled }) else { return [] }
+            // Manual means the first enabled member is THE choice, even when it is unusable.
+            if group.strategy == .manual {
+                guard let first = group.members.first(where: \.enabled), let choice = target(first) else { return [] }
+                return [choice]
+            }
+            let members = Array(group.members.compactMap(target).prefix(64))
+            guard !members.isEmpty else { return [] }
+            switch group.strategy {
+            case .manual, .failover: return members
+            case .roundRobin:
+                let i = advance("group/" + group.id, count: members.count)
+                return Array(members[i...]) + Array(members[..<i])
+            case .leastLoad:
+                return members.enumerated().sorted {
+                    let a = providerLoad[$0.element.provider.id, default: 0]
+                    let b = providerLoad[$1.element.provider.id, default: 0]
+                    return a == b ? $0.offset < $1.offset : a < b
+                }.map(\.element)
+            }
+        }
+        if let slash = model.firstIndex(of: "/") {
+            let id = String(model[..<slash]), name = String(model[model.index(after: slash)...])
+            guard let p = state.providers.first(where: { $0.id == id && $0.enabled && $0.models.contains(name) }),
+                  !usableAccounts(p, config: config).isEmpty else { return [] }
+            return [ResolvedTarget(provider: p, model: name)]
+        }
+        guard state.gateway.allowBareModelNames else { return [] }
+        return Array(state.providers.filter { $0.enabled && $0.models.contains(model) && !usableAccounts($0, config: config).isEmpty }
+            .prefix(64).map { ResolvedTarget(provider: $0, model: model) })
+    }
+    private func advance(_ key: String, count: Int) -> Int {
+        let value = nextIndex[key, default: 0] % count
+        nextIndex[key] = (value + 1) % count
+        // Local configuration changes cannot grow runtime routing metadata without a bound.
+        if nextIndex.count > 4096 { nextIndex = [key: (value + 1) % count] }
+        return value
+    }
+    private func account(_ provider: Provider, config: GatewayRuntimeConfig) -> ProviderAccount? {
+        let accounts = Array(usableAccounts(provider, config: config).prefix(64))
+        let total = accounts.reduce(0) { $0 + min(100, $1.weight) }
+        guard total > 0 else { return nil }
+        var index = advance("account/" + provider.id, count: total)
+        for account in accounts {
+            index -= min(100, account.weight)
+            if index < 0 { return account }
+        }
+        return nil
+    }
+    private func rateAllowed(_ limit: Int) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        arrivals.removeAll { $0 <= now - 60 }
+        guard limit > 0 else { arrivals.removeAll(keepingCapacity: true); return true }
+        guard arrivals.count < min(limit, 10_000) else { return false }
+        arrivals.append(now); return true
+    }
+    func models(_ config: GatewayRuntimeConfig) -> [[String: Any]] {
+        var data: [[String: Any]] = []
+        for p in config.state.providers where p.enabled && !usableAccounts(p, config: config).isEmpty {
+            for model in Set(p.models).sorted() where !model.isEmpty {
+                data.append(["id": p.id + "/" + model, "object": "model", "created": 0, "owned_by": p.name])
+            }
+        }
+        for group in config.state.groups where group.enabled {
+            if !resolve("group/" + group.id, config: config).isEmpty {
+                data.append(["id": "group/" + group.id, "object": "model", "created": 0, "owned_by": "allin-route"])
+            }
+        }
+        return data
+    }
+
+    func handle(_ request: IncomingRequest, config: GatewayRuntimeConfig, port: UInt16,
+                writer: GatewayResponseWriter, record: @escaping (UsageRecord) async -> Void) async throws {
+        let cors = try GatewayAccessPolicy.cors(request.headers, port: port)
+        guard config.state.gateway.enabled else { throw GatewayFailure(503, "gateway disabled") }
+        let protocolKind = GatewayProtocol.inbound(request.path)
+        let known = protocolKind != nil || request.path == "/v1/models" || request.path == "/api/health"
+        // No management surface exists on this listener, even for an inference credential.
+        guard known else { throw GatewayFailure(404, "route not found") }
+        if request.method == "OPTIONS" {
+            guard request.headers["origin"] != nil else { throw GatewayFailure(403, "Origin required for preflight") }
+            let allowed: Set<String> = ["authorization", "content-type", "x-api-key", "anthropic-version", "anthropic-beta"]
+            let requested = (request.headers["access-control-request-headers"] ?? "").lowercased().split(separator: ",")
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+            let method = request.headers["access-control-request-method"] ?? ""
+            guard requested.allSatisfy(allowed.contains), method == (protocolKind == nil ? "GET" : "POST") else {
+                throw GatewayFailure(403, "preflight forbidden")
+            }
+            var headers = cors
+            headers["Access-Control-Allow-Methods"] = method
+            headers["Access-Control-Allow-Headers"] = requested.joined(separator: ", ")
+            try await writer.head(status: 204, type: "text/plain", headers: headers, length: 0); return
+        }
+        guard request.method == (protocolKind == nil ? "GET" : "POST") else { throw GatewayFailure(405, "method not allowed") }
+        if request.path == "/api/health" { try await writer.json(["ok": true, "name": "All In iOS"], headers: cors); return }
+        guard GatewayAccessPolicy.authenticated(request.headers, key: config.gatewayKey) else { throw GatewayFailure(401, "invalid API key") }
+        guard rateAllowed(config.state.gateway.requestsPerMinute) else { throw GatewayFailure(429, "rate limit exceeded") }
+        if request.path == "/v1/models" { try await writer.json(["object": "list", "data": models(config)], headers: cors); return }
+        guard let inbound = protocolKind else { throw GatewayFailure(404, "route not found") }
+        guard active < max(1, min(32, config.state.gateway.maxConcurrentRequests)) else { throw GatewayFailure(429, "concurrency limit reached") }
+        guard request.headers["content-type"]?.components(separatedBy: ";")[0].lowercased().trimmingCharacters(in: .whitespaces) == "application/json" else {
+            throw GatewayFailure(400, "application/json required")
+        }
+        active += 1; defer { active -= 1 }
+        try await inference(request, inbound: inbound, config: config, port: port, cors: cors, writer: writer, record: record)
+    }
+
+    private func inference(_ request: IncomingRequest, inbound: GatewayProtocol, config: GatewayRuntimeConfig,
+                           port: UInt16, cors: [String: String], writer: GatewayResponseWriter,
+                           record: @escaping (UsageRecord) async -> Void) async throws {
+        let document = try GatewayJSONDocument(request.body)
+        let model = document.object["model"] as! String
+        let streaming = try ProtocolBridge.stream(document.object)
+        let candidates = resolve(model, config: config)
+        guard !candidates.isEmpty else { throw GatewayFailure(404, "model not found or no usable account") }
+        var privacy = PrivacySession(settings: config.state.privacy)
+        let redacted: [String: Any]
+        do { redacted = try privacy.redactRequest(document.object) }
+        catch { throw GatewayFailure(422, "invalid privacy rules") }
+        // Redaction tokens can be split across arbitrary JSON fields AND SSE events. Until a
+        // protocol-aware delta restorer exists, fail BEFORE dispatch; never leak token fragments.
+        guard !streaming || privacy.hitCount == 0 else {
+            throw GatewayFailure(422, "privacy restoration for streaming redacted content is not supported; use non-streaming")
+        }
+        let start = Date()
+        var localFailure = GatewayFailure(503, "no usable route")
+        for (index, candidate) in candidates.enumerated() {
+            try Task.checkCancellation()
+            guard let account = account(candidate.provider, config: config), let secret = config.secrets[account.secretRef] else { continue }
+            let outbound: GatewayProtocol
+            let urlRequest: URLRequest
+            do {
+                outbound = try GatewayProtocol.provider(candidate.provider.protocolKind)
+                var body = redacted; body["model"] = candidate.model
+                let converted = try ProtocolBridge.request(body, from: inbound, to: outbound)
+                let data = inbound == outbound && privacy.hitCount == 0 ? try document.replacingModel(candidate.model) :
+                    try JSONSerialization.data(withJSONObject: converted, options: [.sortedKeys])
+                guard data.count <= HTTPParser.hardBodyLimit else { throw GatewayFailure(413, "outbound request exceeds limit") }
+                urlRequest = try GatewayOutboundPolicy.request(provider: candidate.provider, secret: secret, protocolKind: outbound,
+                    body: data, streaming: streaming, incomingHeaders: request.headers, ownPort: port,
+                    timeout: config.state.gateway.timeoutSeconds)
+            } catch {
+                localFailure = error as? GatewayFailure ?? GatewayFailure(422, "unsupported route configuration")
+                continue // No upstream task was started; selecting another route is safe.
+            }
+            accountLoad[account.id, default: 0] += 1; providerLoad[candidate.provider.id, default: 0] += 1
+            defer { release(account: account.id, provider: candidate.provider.id) }
+            do {
+                let outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
+                                                privacy: privacy, cors: cors, writer: writer)
+                if Self.mayFailover(status: outcome.status, request: document.object), index + 1 < candidates.count {
+                    continue // Only explicit auth/rate rejection; never 5xx or an unknown network outcome.
+                }
+                let tokens = Self.usage(outcome.body)
+                await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
+                    inputTokens: tokens.0, outputTokens: tokens.1, durationMs: Int(Date().timeIntervalSince(start) * 1000),
+                    note: streaming ? "native stream; token usage not observed" : ""))
+                if !(200..<300).contains(outcome.status) {
+                    let status = (300..<400).contains(outcome.status) ? 502 : outcome.status
+                    try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: cors)
+                }
+                return
+            } catch {
+                await record(UsageRecord(model: model, provider: candidate.provider.name,
+                    statusCode: Task.isCancelled ? 499 : 502, durationMs: Int(Date().timeIntervalSince(start) * 1000),
+                    note: "upstream outcome unknown or interrupted; not replayed"))
+                // Crossing this boundary means a request may have executed, even if no headers arrived.
+                // Do not classify DNS, connection resets, timeouts or 5xx as permission to replay.
+                if Task.isCancelled { throw CancellationError() }
+                throw GatewayFailure(502, "upstream outcome unknown or unsupported response; request was not replayed")
+            }
+        }
+        throw localFailure
+    }
+    private func release(account: String, provider: String) {
+        accountLoad[account] = max(0, accountLoad[account, default: 0] - 1)
+        providerLoad[provider] = max(0, providerLoad[provider, default: 0] - 1)
+        if accountLoad[account] == 0 { accountLoad.removeValue(forKey: account) }
+        if providerLoad[provider] == 0 { providerLoad.removeValue(forKey: provider) }
+    }
+    static func mayFailover(status: Int, request: [String: Any]) -> Bool {
+        guard [401, 403, 429].contains(status) else { return false }
+        func hasSideEffects(_ value: Any) -> Bool {
+            if let object = value as? [String: Any] {
+                if !Set(object.keys).isDisjoint(with: ["tools", "tool_calls", "tool_call_id", "function_call", "functions",
+                    "tool_choice", "previous_response_id", "conversation", "background"]) { return true }
+                if let type = object["type"] as? String,
+                   ["tool_use", "tool_result", "function_call", "function_call_output", "computer_call", "mcp_call"].contains(type) { return true }
+                return object.values.contains(where: hasSideEffects)
+            }
+            return (value as? [Any])?.contains(where: hasSideEffects) ?? false
+        }
+        return !hasSideEffects(request)
+    }
+    static func usage(_ data: Data) -> (Int, Int) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usage = object["usage"] as? [String: Any] else { return (0, 0) }
+        let input = (try? ProtocolBridge.integer(usage["prompt_tokens"] ?? usage["input_tokens"])) ?? 0
+        let output = (try? ProtocolBridge.integer(usage["completion_tokens"] ?? usage["output_tokens"])) ?? 0
+        return (input, output)
+    }
+    private struct Outcome { let status: Int; let body: Data }
+    private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
+                         privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter) async throws -> Outcome {
+        let transport = GatewayTransport()
+        defer { transport.cancel() }
+        let headers = try await transport.open(request)
+        guard (200..<300).contains(headers.status) else { return Outcome(status: headers.status, body: Data()) }
+        if streaming {
+            guard inbound == outbound, privacy.hitCount == 0, headers.contentType == "text/event-stream" else {
+                throw GatewayFailure(502, "upstream did not return a supported native event stream")
+            }
+            try await writer.head(status: headers.status, type: "text/event-stream", headers: cors, length: nil)
+            while let chunk = try await transport.next() { try await writer.body(chunk) }
+            try await writer.finish()
+            return Outcome(status: headers.status, body: Data())
+        }
+        guard headers.contentType == "application/json" || headers.contentType.hasSuffix("+json") else {
+            throw GatewayFailure(502, "upstream did not return JSON")
+        }
+        var collected = Data()
+        while let chunk = try await transport.next() {
+            guard chunk.count <= HTTPParser.hardBodyLimit - collected.count else { throw GatewayFailure(502, "upstream response exceeds limit") }
+            collected.append(chunk)
+        }
+        guard (try? JSONSerialization.jsonObject(with: collected)) != nil else { throw GatewayFailure(502, "invalid upstream JSON") }
+        if privacy.hitCount > 0 { collected = try privacy.restoreJSON(collected) }
+        collected = try ProtocolBridge.response(collected, from: outbound, to: inbound)
+        try await writer.head(status: headers.status, type: "application/json; charset=utf-8", headers: cors, length: collected.count)
+        try await writer.body(collected)
+        return Outcome(status: headers.status, body: collected)
+    }
+}
+
+struct GatewayOutboundPolicy {
+    static func request(provider: Provider, secret: String, protocolKind: GatewayProtocol, body: Data,
+                        streaming: Bool, incomingHeaders: [String: String], ownPort: UInt16,
+                        timeout: Int) throws -> URLRequest {
+        guard let components = URLComponents(string: provider.endpoint),
+              let scheme = components.scheme?.lowercased(), let host = components.host?.lowercased(),
+              components.user == nil, components.password == nil, components.query == nil,
+              components.fragment == nil, !host.isEmpty else { throw GatewayFailure(422, "invalid provider endpoint") }
+        let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host) || host.hasPrefix("127.")
+        guard scheme == "https" || (scheme == "http" && local) else {
+            throw GatewayFailure(422, "provider endpoint must use HTTPS; HTTP is allowed only on loopback")
+        }
+        guard components.port != Int(ownPort) else { throw GatewayFailure(422, "provider endpoint loops back to this gateway port") }
+        let parts = components.path.split(separator: "/").map(String.init)
+        guard !parts.contains(where: { $0 == "." || $0 == ".." }),
+              !components.path.contains("%2f") && !components.path.contains("%2F") else {
+            throw GatewayFailure(422, "invalid provider endpoint path")
+        }
+        var target = components
+        target.path = "/" + (parts + [String(protocolKind.suffix.dropFirst())]).joined(separator: "/")
+        guard let url = target.url else { throw GatewayFailure(422, "invalid provider endpoint URL") }
+        var request = URLRequest(url: url, timeoutInterval: TimeInterval(max(5, min(600, timeout))))
+        request.httpMethod = "POST"; request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(streaming ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue("AllIn-iOS-Gateway/1", forHTTPHeaderField: "User-Agent")
+        if protocolKind == .messages {
+            request.setValue(secret, forHTTPHeaderField: "x-api-key")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            if let beta = incomingHeaders["anthropic-beta"], beta.utf8.count <= 1024,
+               beta.utf8.allSatisfy({ (32...126).contains($0) }) {
+                request.setValue(beta, forHTTPHeaderField: "anthropic-beta")
+            }
+        } else { request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization") }
+        let forbidden = ["authorization", "proxy-authorization", "proxy-authenticate", "cookie", "set-cookie", "host",
+            "connection", "content-length", "transfer-encoding", "accept-encoding", "origin", "referer", "forwarded",
+            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-api-key", "anthropic-version", "content-type"]
+        for (name, value) in provider.defaultHeaders {
+            let lower = name.lowercased()
+            guard HTTPParser.validHeaderName(name), !forbidden.contains(lower), !lower.hasPrefix("proxy-"),
+                  !lower.hasPrefix("sec-"), !lower.hasPrefix("access-control-"),
+                  !value.isEmpty, value.utf8.count <= 4096,
+                  value.utf8.allSatisfy({ (32...126).contains($0) }) else {
+                throw GatewayFailure(422, "provider contains unsafe default headers")
+            }
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        return request
+    }
+}

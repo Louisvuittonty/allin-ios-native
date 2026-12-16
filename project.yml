@@ -1,0 +1,58 @@
+name: AllInIOS
+options:
+  bundleIdPrefix: io.github.louisvuittonty
+  deploymentTarget:
+    iOS: "26.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGNING_ALLOWED: "NO"
+targets:
+  AllInIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.louisvuittonty.allin-native
+        PRODUCT_NAME: AllIn
+        PRODUCT_MODULE_NAME: AllInIOS
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_EMIT_LOC_STRINGS: YES
+    info:
+      path: Config/Info.plist
+      properties:
+        CFBundleDisplayName: All In
+        UILaunchScreen: {}
+        NSLocalNetworkUsageDescription: "All In serves the AI gateway to your local network while the app is active."
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+  AllInIOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: AllInIOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.louisvuittonty.allin-native.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  AllInIOS:
+    build:
+      targets:
+        AllInIOS: all
+    test:
+      targets:
+        - AllInIOSTests
+      gatherCoverageData: true
