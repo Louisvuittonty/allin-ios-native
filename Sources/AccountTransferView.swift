@@ -23,6 +23,13 @@ struct AccountTransferView: View {
 
     private var provider: Provider? { store.state.providers.first(where: { $0.id == providerID }) }
     private var externalID: String? { provider.flatMap { APIKeyAccountTransfer.providerID(for: $0.name) } }
+    private var importableIDs: Set<UUID> { selected.subtracting(duplicateIDs) }
+    private var previewSummary: String {
+        let total = imported.count
+        let duplicates = duplicateIDs.count
+        let added = max(0, total - duplicates)
+        return "预览：\(total) 条 · 新增 \(added) 条 · 重复跳过 \(duplicates) 条"
+    }
 
     var body: some View {
         Form {
@@ -49,7 +56,7 @@ struct AccountTransferView: View {
                     Label(busy ? "正在读取…" : "选择账号 JSON 文件", systemImage: "folder")
                 }.disabled(busy || externalID == nil)
                 if !imported.isEmpty {
-                    Text("预览：\(imported.count) 条 · 新增 \(imported.count - duplicateIDs.count) 条 · 重复跳过 \(duplicateIDs.count) 条")
+                    Text(previewSummary)
                         .font(.subheadline.weight(.medium))
                     ForEach(imported) { entry in
                         HStack {
@@ -67,8 +74,8 @@ struct AccountTransferView: View {
                             .disabled(duplicateIDs.contains(entry.id))
                         }
                     }
-                    Button("预览后导入所选 \(selected.subtracting(duplicateIDs).count) 条…") { confirmImport = true }
-                        .disabled(busy || selected.subtracting(duplicateIDs).isEmpty)
+                    Button("预览后导入所选 \(importableIDs.count) 条…") { confirmImport = true }
+                        .disabled(busy || importableIDs.isEmpty)
                     Button("清除预览", role: .destructive) { imported = []; selected.removeAll(); duplicateIDs.removeAll() }
                         .font(.footnote)
                 }
