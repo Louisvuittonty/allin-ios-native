@@ -223,6 +223,9 @@ enum APIKeyAccountTransfer {
                 result.append(try makeTransferredKey(secret: secret, label: "API Key \(result.count + 1)", enabled: true))
                 continue
             }
+            guard var object = entry.raw as? [String: Any] else {
+                throw GatewayFailure(422, "旧版账号记录必须是对象；仅 keys 列表可包含字符串")
+            }
             if object.keys.contains(where: { ["allowedModels", "allowed_models", "modelAllowlist", "model_allowlist"].contains($0) }) {
                 throw GatewayFailure(422, "文件含账户级模型限制；选择性 API Key 导入无法保留该权限。请使用完整加密备份。")
             }
