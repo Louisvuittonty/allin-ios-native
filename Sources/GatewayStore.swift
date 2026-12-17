@@ -69,30 +69,34 @@ final class GatewayStore: ObservableObject {
     }
 
     var enabledProviderCount: Int {
-        state.providers.filter { item in
-            item.enabled && item.accounts.contains(where: { account in
-                account.enabled && !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
-            })
+        state.providers.filter { provider in
+            provider.enabled && provider.models.contains { model in
+                provider.accounts.contains { account in
+                    account.enabled && account.weight > 0 && account.allows(model: model) &&
+                        !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+                }
+            }
         }.count
     }
     var modelCount: Int { publicModelCatalog.count }
     var publicModelCatalog: [(id: String, name: String, owner: String)] {
-        func usableProvider(_ id: String) -> Provider? {
+        func usableProvider(_ id: String, for model: String) -> Provider? {
             state.providers.first(where: { item in
                 item.id == id && item.enabled && item.accounts.contains(where: { account in
-                    account.enabled && !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+                    account.enabled && account.weight > 0 && account.allows(model: model) &&
+                        !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
                 })
             })
         }
         var models: [(id: String, name: String, owner: String)] = []
-        for item in state.providers where item.enabled && usableProvider(item.id) != nil {
-            for name in Set(item.models).sorted() where !name.isEmpty {
+        for item in state.providers where item.enabled {
+            for name in Set(item.models).sorted() where !name.isEmpty && usableProvider(item.id, for: name) != nil {
                 models.append(("\(item.id)/\(name)", name, item.name))
             }
         }
         for group in state.groups where group.enabled {
             let members = group.members.filter { member in
-                guard member.enabled, let target = usableProvider(member.providerID) else { return false }
+                guard member.enabled, let target = usableProvider(member.providerID, for: member.model) else { return false }
                 return target.models.contains(member.model)
             }
             let canResolve: Bool
@@ -296,6 +300,7 @@ final class GatewayStore: ObservableObject {
               refs.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 128 }), Set(refs).count == refs.count,
               Set(accounts.map(\.id)).count == accounts.count,
               accounts.allSatisfy({ (0...100).contains($0.weight) }),
+              accounts.allSatisfy(\.hasValidModelAllowlist),
               accounts.allSatisfy({ !$0.enabled || !(payload.secrets[$0.secretRef] ?? "").isEmpty }),
               payload.secrets.keys.allSatisfy(refs.contains),
               payload.secrets.values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16_384 && $0.utf8.allSatisfy({ (33...126).contains($0) }) }) else {
@@ -416,6 +421,10 @@ final class GatewayStore: ObservableObject {
         let existing = state.providers.firstIndex(where: { $0.id == incoming.id })
         guard existing != nil || allowCreate else { throw GatewayFailure(409, "供应商已被删除") }
         guard existing != nil || state.providers.count < 200 else { throw GatewayFailure(413, "供应商数量达到安全上限") }
+        guard incoming.models.count <= 1000, incoming.accounts.count <= 256,
+              incoming.accounts.allSatisfy(\.hasValidModelAllowlist) else {
+            throw GatewayFailure(422, "供应商模型或账户权限配置无效")
+        }
         var next = state
         if let existing { next.providers[existing] = incoming } else { next.providers.append(incoming) }
         let encoded = try JSONEncoder.allIn.encode(next)

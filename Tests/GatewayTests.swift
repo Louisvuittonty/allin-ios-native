@@ -190,6 +190,57 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-upstream")
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
     }
+    func testLoopbackPerAccountModelAllowlistControlsCatalogAndEveryRouteShape() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("pool", port: upstream.port)
+        provider.models = ["m", "premium", "blocked"]
+        provider.accounts = [
+            ProviderAccount(id: "general", name: "General", secretRef: "secret-general", allowedModels: ["m"]),
+            ProviderAccount(id: "premium", name: "Premium", secretRef: "secret-premium", allowedModels: ["premium"]),
+            ProviderAccount(id: "none", name: "No access", secretRef: "secret-none", allowedModels: [])
+        ]
+        var state = makeConfig([provider]).state
+        state.gateway.allowBareModelNames = true
+        state.groups = [
+            RouteGroup(id: "fallback", name: "Fallback", strategy: .failover, members: [
+                RouteMember(providerID: "pool", model: "blocked"),
+                RouteMember(providerID: "pool", model: "premium")
+            ]),
+            RouteGroup(id: "denied", name: "Denied", strategy: .failover,
+                members: [RouteMember(providerID: "pool", model: "blocked")])
+        ]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "secret-general": "key-general", "secret-premium": "key-premium", "secret-none": "key-none"
+        ])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+
+        let (catalogBody, catalogStatus) = try await call(port, "/v1/models")
+        XCTAssertEqual(catalogStatus, 200)
+        let catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogBody) as? [String: Any])
+        let entries = try XCTUnwrap(catalog["data"] as? [[String: Any]])
+        XCTAssertEqual(entries.compactMap { $0["id"] as? String }, ["pool/m", "pool/premium", "group/fallback"])
+
+        for model in ["pool/m", "pool/premium", "group/fallback", "m"] {
+            let (_, status) = try await call(port, "/v1/chat/completions", body: [
+                "model": model, "messages": [["role": "user", "content": "fixture"]]
+            ])
+            XCTAssertEqual(status, 200, "model route should resolve through an account explicitly permitted for \(model)")
+        }
+        let (_, deniedModelStatus) = try await call(port, "/v1/chat/completions", body: [
+            "model": "pool/blocked", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        let (_, deniedGroupStatus) = try await call(port, "/v1/chat/completions", body: [
+            "model": "group/denied", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(deniedModelStatus, 404)
+        XCTAssertEqual(deniedGroupStatus, 404)
+        XCTAssertEqual(upstream.requests.count, 4, "Denied models must never reach upstream")
+        XCTAssertEqual(upstream.requests.compactMap { $0.headers["authorization"] }, [
+            "Bearer key-general", "Bearer key-premium", "Bearer key-premium", "Bearer key-general"
+        ], "Every route shape must select an account whose exact model allowlist includes the resolved model")
+    }
+
     func testManualHasNoFallbackAndCatalogRequiresUsableAccount() async throws {
         var first = makeProvider("a", port: 4000); first.accounts[0].enabled = false
         let second = makeProvider("b", port: 4001)

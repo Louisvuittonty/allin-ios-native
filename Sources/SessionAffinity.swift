@@ -204,9 +204,11 @@ private struct RoutingFingerprint: Codable {
         let enabled: Bool
         let weight: Int
         let coolDownUntil: Date?
+        let allowedModels: [String]?
         init(_ account: ProviderAccount) {
             id = account.id; secretRef = account.secretRef; enabled = account.enabled
             weight = account.weight; coolDownUntil = account.coolDownUntil
+            allowedModels = account.allowedModels?.sorted()
         }
     }
     struct ProviderFingerprint: Codable {

@@ -56,9 +56,24 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     var enabled: Bool = true
     var weight: Int = 1
     var secretRef: String = UUID().uuidString
+    /// `nil` preserves legacy behavior: this key can serve every enabled model.
+    /// A present list is an exact allowlist; an empty list grants no inference models.
+    var allowedModels: [String]? = nil
     var requestCount: Int = 0
     var failureCount: Int = 0
     var coolDownUntil: Date? = nil
+
+    func allows(model: String) -> Bool {
+        guard hasValidModelAllowlist else { return false }
+        return allowedModels.map { $0.contains(model) } ?? true
+    }
+
+    var hasValidModelAllowlist: Bool {
+        guard let allowedModels else { return true }
+        return allowedModels.count <= 1000 && Set(allowedModels).count == allowedModels.count &&
+            allowedModels.allSatisfy { !$0.isEmpty && $0.utf8.count <= 512 &&
+                !$0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) }
+    }
 }
 
 struct Provider: Codable, Identifiable, Hashable {

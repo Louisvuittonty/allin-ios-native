@@ -225,17 +225,17 @@ actor GatewayRouter {
     private var arrivals: [TimeInterval] = []
     private var sessionAffinity = SessionAffinityStore()
 
-    func usableAccounts(_ provider: Provider, config: GatewayRuntimeConfig) -> [ProviderAccount] {
-        provider.accounts.filter {
-            $0.enabled && $0.weight > 0 && ($0.coolDownUntil ?? .distantPast) <= Date() &&
-            !(config.secrets[$0.secretRef] ?? "").isEmpty
+    func usableAccounts(_ provider: Provider, model: String, config: GatewayRuntimeConfig) -> [ProviderAccount] {
+        provider.accounts.filter { account in
+            account.enabled && account.weight > 0 && (account.coolDownUntil ?? .distantPast) <= Date() &&
+            !(config.secrets[account.secretRef] ?? "").isEmpty && account.allows(model: model)
         }
     }
     func resolve(_ model: String, config: GatewayRuntimeConfig, advanceGroup: Bool = true) -> [ResolvedTarget] {
         let state = config.state
         func target(_ member: RouteMember) -> ResolvedTarget? {
             guard member.enabled, let p = state.providers.first(where: { $0.id == member.providerID }),
-                  p.enabled, p.models.contains(member.model), !usableAccounts(p, config: config).isEmpty else { return nil }
+                  p.enabled, p.models.contains(member.model), !usableAccounts(p, model: member.model, config: config).isEmpty else { return nil }
             return ResolvedTarget(provider: p, model: member.model)
         }
         if model.hasPrefix("group/") {
@@ -264,11 +264,11 @@ actor GatewayRouter {
         if let slash = model.firstIndex(of: "/") {
             let id = String(model[..<slash]), name = String(model[model.index(after: slash)...])
             guard let p = state.providers.first(where: { $0.id == id && $0.enabled && $0.models.contains(name) }),
-                  !usableAccounts(p, config: config).isEmpty else { return [] }
+                  !usableAccounts(p, model: name, config: config).isEmpty else { return [] }
             return [ResolvedTarget(provider: p, model: name)]
         }
         guard state.gateway.allowBareModelNames else { return [] }
-        return Array(state.providers.filter { $0.enabled && $0.models.contains(model) && !usableAccounts($0, config: config).isEmpty }
+        return Array(state.providers.filter { $0.enabled && $0.models.contains(model) && !usableAccounts($0, model: model, config: config).isEmpty }
             .prefix(64).map { ResolvedTarget(provider: $0, model: model) })
     }
     private func advance(_ key: String, count: Int) -> Int {
@@ -278,9 +278,9 @@ actor GatewayRouter {
         if nextIndex.count > 4096 { nextIndex = [key: (value + 1) % count] }
         return value
     }
-    private func account(_ provider: Provider, config: GatewayRuntimeConfig,
+    private func account(_ provider: Provider, model: String, config: GatewayRuntimeConfig,
                          preferred: SessionAffinityTarget? = nil) -> ProviderAccount? {
-        let accounts = Array(usableAccounts(provider, config: config).prefix(64))
+        let accounts = Array(usableAccounts(provider, model: model, config: config).prefix(64))
         if let preferred, preferred.providerID == provider.id, preferred.endpoint == provider.endpoint,
            preferred.protocolKind == provider.protocolKind,
            let account = accounts.first(where: { $0.id == preferred.accountID && $0.secretRef == preferred.secretRef }) {
@@ -304,8 +304,8 @@ actor GatewayRouter {
     }
     func models(_ config: GatewayRuntimeConfig) -> [[String: Any]] {
         var data: [[String: Any]] = []
-        for p in config.state.providers where p.enabled && !usableAccounts(p, config: config).isEmpty {
-            for model in Set(p.models).sorted() where !model.isEmpty {
+        for p in config.state.providers where p.enabled {
+            for model in Set(p.models).sorted() where !model.isEmpty && !usableAccounts(p, model: model, config: config).isEmpty {
                 data.append(["id": p.id + "/" + model, "object": "model", "created": 0, "owned_by": p.name])
             }
         }
@@ -346,8 +346,11 @@ actor GatewayRouter {
         if request.path == "/v1/models" { try await writer.json(["object": "list", "data": models(config)], headers: cors); return }
         if request.path == "/api/status" {
             let usable = config.state.providers.filter { provider in
-                provider.enabled && provider.accounts.contains { account in
-                    account.enabled && !(config.secrets[account.secretRef] ?? "").isEmpty
+                provider.enabled && provider.models.contains { model in
+                    provider.accounts.contains { account in
+                        account.enabled && account.weight > 0 && account.allows(model: model) &&
+                            !(config.secrets[account.secretRef] ?? "").isEmpty
+                    }
                 }
             }.count
             let response: [String: Any] = [
@@ -390,7 +393,7 @@ actor GatewayRouter {
             let now = ProcessInfo.processInfo.systemUptime
             let reserved = sessionAffinity.reserve(affinityKey, configuration: affinityConfiguration, now: now) {
                 guard let first = resolve(model, config: config, advanceGroup: true).first,
-                      let firstAccount = account(first.provider, config: config) else { return nil }
+                      let firstAccount = account(first.provider, model: first.model, config: config) else { return nil }
                 return SessionAffinityTarget(providerID: first.provider.id, endpoint: first.provider.endpoint,
                     protocolKind: first.provider.protocolKind, model: first.model,
                     accountID: firstAccount.id, secretRef: firstAccount.secretRef)
@@ -402,7 +405,7 @@ actor GatewayRouter {
         var candidates = resolve(model, config: config, advanceGroup: preferredTarget == nil)
         if let cachedTarget = preferredTarget {
             if let preferredIndex = candidates.firstIndex(where: { cachedTarget.matches($0.provider, model: $0.model) }),
-               usableAccounts(candidates[preferredIndex].provider, config: config).contains(where: {
+               usableAccounts(candidates[preferredIndex].provider, model: candidates[preferredIndex].model, config: config).contains(where: {
                    $0.id == cachedTarget.accountID && $0.secretRef == cachedTarget.secretRef
                }) {
                 let preferred = candidates.remove(at: preferredIndex)
@@ -431,7 +434,7 @@ actor GatewayRouter {
         for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
             let preferredAccount = preferredTarget.flatMap { $0.matches(candidate.provider, model: candidate.model) ? $0 : nil }
-            guard let account = account(candidate.provider, config: config, preferred: preferredAccount),
+            guard let account = account(candidate.provider, model: candidate.model, config: config, preferred: preferredAccount),
                   let secret = config.secrets[account.secretRef] else { continue }
             let outbound: GatewayProtocol
             let urlRequest: URLRequest

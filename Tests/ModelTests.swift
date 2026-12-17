@@ -13,6 +13,25 @@ final class ModelTests: XCTestCase {
         XCTAssertThrowsError(try APIKeyAccountTransfer.parse(original, expectedProviderID: "anthropic"))
     }
 
+    func testAccountModelAllowlistIsExactAndLegacyAccountsRemainUnrestricted() throws {
+        let legacy = Data(#"{"id":"legacy","name":"Legacy","enabled":true,"weight":1,"secretRef":"legacy-ref","requestCount":0,"failureCount":0}"#.utf8)
+        let decoded = try JSONDecoder().decode(ProviderAccount.self, from: legacy)
+        XCTAssertNil(decoded.allowedModels, "Missing allowlist preserves legacy unrestricted behavior")
+        XCTAssertTrue(decoded.allows(model: "any-model"))
+
+        var restricted = ProviderAccount(id: "restricted", name: "Restricted")
+        restricted.allowedModels = ["model-A", "model/B"]
+        XCTAssertTrue(restricted.allows(model: "model-A"))
+        XCTAssertTrue(restricted.allows(model: "model/B"))
+        XCTAssertFalse(restricted.allows(model: "model-a"), "Matching is exact and case-sensitive")
+        XCTAssertFalse(restricted.allows(model: "model-A-preview"), "Prefix matching must not broaden access")
+        restricted.allowedModels = []
+        XCTAssertFalse(restricted.allows(model: "model-A"), "An explicit empty list denies all models")
+        restricted.allowedModels = ["model-A", "model-A"]
+        XCTAssertFalse(restricted.hasValidModelAllowlist, "Duplicate model IDs are rejected on save/restore")
+        XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid permissions fail closed at runtime")
+    }
+
     func testLegacyAndroidProviderBlocksImportOnlyAPIKeys() throws {
         let legacy = Data(#"{"providers":[{"id":"openai","accounts":[],"keys":["sk-old-string-123",{"key":"sk-old-object-456","name":"disabled","off":true}]},{"id":"anthropic","accounts":[],"keys":["sk-other-provider-789"]}]}"#.utf8)
         let parsed = try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "openai")
@@ -156,7 +175,7 @@ final class ModelTests: XCTestCase {
     func testEncryptedBackupRoundTripsWithoutExposingCredentials() throws {
         var state = PersistentState()
         state.gateway.enabled = false
-        let account = ProviderAccount(id: "acct", secretRef: "secret-ref")
+        let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"])
         state.providers = [Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
         let first = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
@@ -169,6 +188,7 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.gatewayKey, payload.gatewayKey)
         XCTAssertEqual(opened.secrets, payload.secrets)
         XCTAssertEqual(opened.state.providers, payload.state.providers)
+        XCTAssertEqual(opened.state.providers.first?.accounts.first?.allowedModels, ["m"])
         XCTAssertFalse(opened.state.gateway.enabled)
     }
 
@@ -281,10 +301,10 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(store.target(for: key, now: 1821), "A mapping must expire after 30 minutes of inactivity")
         let renewed = try XCTUnwrap(store.reserve(key, configuration: fingerprint, now: 2000, proposedTarget: { target }).0)
         store.bind(renewed, target: target, configuration: fingerprint, now: 2000)
-        var changed = provider; changed.accounts[0].enabled = false
+        var changed = provider; changed.accounts[0].allowedModels = ["other"]
         let next = store.observeConfiguration(enabled: true, providers: [changed], groups: [])
         XCTAssertNotEqual(next, fingerprint)
-        XCTAssertNil(store.target(for: key, now: 2001), "Configuration edits must retire old session targets")
+        XCTAssertNil(store.target(for: key, now: 2001), "Changing account model permissions must retire old session targets")
         let pendingKey = try XCTUnwrap(store.key(headers: ["x-session-id": "pending"], body: [:], protocolKind: .chat, model: "p/m"))
         let owner = try XCTUnwrap(store.reserve(pendingKey, configuration: next, now: 2100, proposedTarget: { target }).0)
         let joined = try XCTUnwrap(store.reserve(pendingKey, configuration: next, now: 2101).0)

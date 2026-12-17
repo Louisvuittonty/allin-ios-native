@@ -124,7 +124,13 @@ private struct ProviderCard: View {
                             if let i = updated.accounts.firstIndex(where: { $0.id == account.id }) {
                                 updated.accounts[i].enabled = enabled; store.updateProvider(updated)
                             }
-                        })) { Text(account.name).font(.subheadline) }
+                        })) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(account.name).font(.subheadline)
+                                Text(account.allowedModels.map { $0.isEmpty ? "无模型权限" : "限制 \($0.count) 个模型" } ?? "全部供应商模型")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
                         Button { accountTarget = AccountEditorTarget(provider: current, account: account) } label: {
                             Image(systemName: "ellipsis.circle").foregroundStyle(.secondary)
                         }.buttonStyle(.borderless).accessibilityLabel("编辑账户\(account.name)")
@@ -325,6 +331,8 @@ struct ProviderAccountEditor: View {
     @State private var name: String
     @State private var key = ""
     @State private var enabled: Bool
+    @State private var restrictModels: Bool
+    @State private var allowedModels: Set<String>
     @State private var deleteConfirm = false
     @State private var credentialError: String?
 
@@ -332,6 +340,16 @@ struct ProviderAccountEditor: View {
         self.store = store; self.provider = provider; self.account = account
         _name = State(initialValue: account?.name ?? "API Key")
         _enabled = State(initialValue: account?.enabled ?? true)
+        _restrictModels = State(initialValue: account?.allowedModels != nil)
+        _allowedModels = State(initialValue: Set(account?.allowedModels ?? []))
+    }
+
+    private var currentProvider: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
+    private var modelOptions: [String] { Array(Set(currentProvider.models).union(allowedModels)).sorted() }
+    private func modelBinding(_ model: String) -> Binding<Bool> {
+        Binding(get: { allowedModels.contains(model) }, set: { selected in
+            if selected { allowedModels.insert(model) } else { allowedModels.remove(model) }
+        })
     }
     var body: some View {
         Form {
@@ -341,6 +359,24 @@ struct ProviderAccountEditor: View {
                 Toggle("启用账户", isOn: $enabled)
                 Text("凭据存于钥匙串，不显示、不记录日志。多账户可用于轮换。")
                     .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("模型权限") {
+                Toggle("限制可用模型", isOn: $restrictModels)
+                if restrictModels {
+                    Text("仅允许此 API Key 请求下列精确模型 ID。未勾选模型时，该账户不会用于推理。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if modelOptions.isEmpty {
+                        Text("此供应商还没有模型目录；请先同步或手动添加模型。")
+                            .font(.footnote).foregroundStyle(.orange)
+                    }
+                    ForEach(modelOptions, id: \.self) { model in
+                        Toggle(model, isOn: modelBinding(model))
+                            .font(.system(.footnote, design: .monospaced))
+                    }
+                } else {
+                    Text("此账户可用于供应商下所有已公开模型；旧版账户默认使用此设置。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
             if let credentialError {
                 Section { Text(credentialError).font(.footnote).foregroundStyle(.red) }
@@ -376,6 +412,11 @@ struct ProviderAccountEditor: View {
         } else { item = ProviderAccount(name: name) }
         item.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         item.enabled = enabled
+        item.allowedModels = restrictModels ? allowedModels.sorted() : nil
+        guard item.hasValidModelAllowlist else {
+            credentialError = "账户模型范围无效或超过 1,000 个限制。"
+            return
+        }
         var previousCredentialRef: String?
         var stagedCredentialRef: String?
         if !key.isEmpty {
@@ -454,7 +495,10 @@ private struct ModelSyncPanel: View {
                 Button { Task { await sync() } } label: {
                     if isLoading { ProgressView() }
                     else { Label("同步候选", systemImage: "arrow.triangle.2.circlepath") }
-                }.disabled(isLoading || !latest.accounts.contains(where: \.enabled))
+                }.disabled(isLoading || !latest.accounts.contains(where: { account in
+                    account.enabled && account.weight > 0 &&
+                        (account.allowedModels == nil || !(account.allowedModels ?? []).isEmpty)
+                }))
             }
             if let message {
                 Text(message).font(.caption).foregroundStyle(message.hasPrefix("已") ? .green : .orange)
@@ -490,7 +534,10 @@ private struct ModelSyncPanel: View {
                             else { Label("测试", systemImage: "bolt.horizontal.circle") }
                         }
                         .font(.caption2)
-                        .disabled(testingModel != nil)
+                        .disabled(testingModel != nil || !latest.accounts.contains(where: { account in
+                            account.enabled && account.allows(model: model) &&
+                                !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+                        }))
                     }
                 }
                 if let testResult {
@@ -524,9 +571,10 @@ private struct ModelSyncPanel: View {
         catch let failure as GatewayFailure { message = failure.message; return }
         catch { message = "自定义请求头无效，已拒绝请求。"; return }
         guard let account = latest.accounts.first(where: { item in
-            item.enabled && !(SecretStore.shared.read("provider-secret-\(item.secretRef)") ?? "").isEmpty
+            item.enabled && item.weight > 0 && (item.allowedModels == nil || !(item.allowedModels ?? []).isEmpty) &&
+                !(SecretStore.shared.read("provider-secret-\(item.secretRef)") ?? "").isEmpty
         }), let secret = SecretStore.shared.read("provider-secret-\(account.secretRef)"), !secret.isEmpty else {
-            message = "没有已启用且已配置密钥的账户。"; return
+            message = "没有已启用、配置有效且至少允许一个模型的 API Key 账户。"; return
         }
         let base = latest.endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: base + "/models") else { message = "无法构造模型列表地址。"; return }
@@ -596,9 +644,10 @@ private struct ModelSyncPanel: View {
             testResult = "测试未发送：供应商已删除、停用或端点不安全。"; return
         }
         guard let account = current.accounts.first(where: { item in
-            item.enabled && !(SecretStore.shared.read("provider-secret-\(item.secretRef)") ?? "").isEmpty
+            item.enabled && item.allows(model: model) &&
+                !(SecretStore.shared.read("provider-secret-\(item.secretRef)") ?? "").isEmpty
         }), let secret = SecretStore.shared.read("provider-secret-\(account.secretRef)"), !secret.isEmpty else {
-            testResult = "没有已启用且已配置的 API Key 账户。"; return
+            testResult = "没有已启用、已配置且获准使用该模型的 API Key 账户。"; return
         }
         do {
             let kind = try GatewayProtocol.provider(current.protocolKind)
