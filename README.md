@@ -8,7 +8,7 @@ This remains an early native milestone, not a 1:1 replica. Implemented surfaces 
 
 Still missing or incomplete versus Android: provider-specific OAuth/device sessions, refresh and vendor service adapters; WorkBuddy tasks, check-in and quota; Codex/Copilot native compatibility; full Responses/streaming tool-image-reasoning fidelity; image/audio/video; complete model capability/account-affinity/governance parity. All 22 gateway regressions and all 12 context-budget tests passed in that run; this is not proof of end-to-end vendor compatibility or crash-recovery completeness. **No IPA has been produced or approved.** See [`PARITY.md`](PARITY.md). No real subscription, paid API, live provider login, or physical device has been verified.
 
-The preceding snapshot `4bce4998...` passed 59 tests, the navigation smoke and device build. In CI `49978208592`, the 12 restore-transaction tests and new legacy-default test passed, but the gateway suite failed because its helper did not explicitly enable the listener. The exact URL assertion had passed in prior UI runs; the new explicit activation UI test did not run after the unit-test gate stopped. These are test-fixture updates, not a relaxation of the production 503 guard. Provider parity and real-account verification remain incomplete.
+The loopback gateway now also has a pending authenticated `/api/status` endpoint returning the actual listener port, foreground limitation and non-secret counts only; a regression checks no-key rejection and that no credential fields are present. Its Xcode run is pending.
 
 The UI deliberately does not expose fake sign-in or reward-claim buttons. A generic API Key entry is not equivalent to the Android provider OAuth integrations.
 

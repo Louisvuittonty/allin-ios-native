@@ -206,6 +206,25 @@ final class GatewayTests: XCTestCase {
         XCTAssertTrue(GatewayRouter.mayFailover(status: 429, request: ["messages": []]))
     }
 
+    func testLoopbackAuthenticatedStatusReportsEffectiveListenerWithoutSecrets() async throws {
+        let server = try await gateway(makeConfig([makeProvider("p", port: 9)])); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        let denied = try await call(port, "/api/status", key: nil)
+        XCTAssertEqual(denied.1, 401)
+        let (body, status) = try await call(port, "/api/status")
+        XCTAssertEqual(status, 200)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["ok"] as? Bool, true)
+        XCTAssertNil(object["gatewayKey"])
+        let gateway = try XCTUnwrap(object["gateway"] as? [String: Any])
+        XCTAssertEqual(gateway["running"] as? Bool, true)
+        XCTAssertEqual(gateway["port"] as? Int, Int(port))
+        XCTAssertEqual(gateway["foregroundOnly"] as? Bool, true)
+        XCTAssertEqual(object["configuredProviders"] as? Int, 1)
+        XCTAssertEqual(object["usableProviders"] as? Int, 1)
+        XCTAssertEqual(object["availableModels"] as? Int, 1)
+    }
+
     func testLoopbackAuthManagementAndModelAllowlistNeverHitUpstream() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         let provider = makeProvider("p", port: upstream.port)

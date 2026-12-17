@@ -314,7 +314,7 @@ actor GatewayRouter {
         let cors = try GatewayAccessPolicy.cors(request.headers, port: port)
         guard config.state.gateway.enabled else { throw GatewayFailure(503, "gateway disabled") }
         let protocolKind = GatewayProtocol.inbound(request.path)
-        let known = protocolKind != nil || request.path == "/v1/models" || request.path == "/api/health"
+        let known = protocolKind != nil || request.path == "/v1/models" || request.path == "/api/health" || request.path == "/api/status"
         // No management surface exists on this listener, even for an inference credential.
         guard known else { throw GatewayFailure(404, "route not found") }
         if request.method == "OPTIONS" {
@@ -336,6 +336,22 @@ actor GatewayRouter {
         guard GatewayAccessPolicy.authenticated(request.headers, key: config.gatewayKey) else { throw GatewayFailure(401, "invalid API key") }
         guard rateAllowed(config.state.gateway.requestsPerMinute) else { throw GatewayFailure(429, "rate limit exceeded") }
         if request.path == "/v1/models" { try await writer.json(["object": "list", "data": models(config)], headers: cors); return }
+        if request.path == "/api/status" {
+            let usable = config.state.providers.filter { provider in
+                provider.enabled && provider.accounts.contains { account in
+                    account.enabled && !(config.secrets[account.secretRef] ?? "").isEmpty
+                }
+            }.count
+            let response: [String: Any] = [
+                "ok": true,
+                "name": "All In iOS",
+                "gateway": ["running": true, "port": Int(port), "foregroundOnly": true],
+                "configuredProviders": config.state.providers.count,
+                "usableProviders": usable,
+                "availableModels": models(config).count
+            ]
+            try await writer.json(response, headers: cors); return
+        }
         guard let inbound = protocolKind else { throw GatewayFailure(404, "route not found") }
         guard active < max(1, min(32, config.state.gateway.maxConcurrentRequests)) else { throw GatewayFailure(429, "concurrency limit reached") }
         guard request.headers["content-type"]?.components(separatedBy: ";")[0].lowercased().trimmingCharacters(in: .whitespaces) == "application/json" else {
