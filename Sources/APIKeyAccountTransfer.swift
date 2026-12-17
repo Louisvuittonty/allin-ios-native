@@ -135,6 +135,8 @@ enum APIKeyAccountTransfer {
             let fields: Set<String> = ["allowedModels", "allowed_models", "modelAllowlist", "model_allowlist"]
             return object.contains { key, child in
                 let normalized = key.lowercased().filter { $0.isLetter }
+                let looksLikeModelRestriction = normalized.contains("model") &&
+                    ["allow", "restrict", "permission", "access", "scope"].contains { normalized.contains($0) }
                 let looksLikeRateLimit = ["requestlimitperminute", "requestsperminutelimit",
                     "accountrequestlimitperminute", "accountrequestsperminute", "peraccountrequestlimit",
                     "peraccountrequestsperminute", "peraccountrpm", "accountrpm", "ratelimitperminute",
