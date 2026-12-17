@@ -41,6 +41,7 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(state.groups.isEmpty)
         XCTAssertTrue(state.usage.isEmpty)
         XCTAssertFalse(state.gateway.allowBareModelNames)
+        XCTAssertFalse(state.gateway.enabled, "A fresh install must not expose a listener until the user enables it")
         XCTAssertEqual(state.gateway.port, 3425)
     }
 
@@ -144,5 +145,10 @@ final class ModelTests: XCTestCase {
         var settings = PrivacySettings()
         settings.customPatterns = ["["]
         XCTAssertThrowsError(try PrivacySession.validate(settings))
+    }
+
+    func testLegacyGatewayConfigWithoutEnabledFieldPreservesExistingDefault() throws {
+        let config = try JSONDecoder.allIn.decode(GatewayConfig.self, from: Data("{}".utf8))
+        XCTAssertTrue(config.enabled, "Persisted legacy configs retain their pre-existing activation behavior")
     }
 }

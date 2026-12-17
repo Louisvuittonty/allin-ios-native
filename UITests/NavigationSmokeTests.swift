@@ -1,7 +1,7 @@
 import XCTest
 
-/// Navigation-only UI regression. It never adds credentials, sends a generation
-/// request, restores a backup, claims rewards, or changes gateway settings.
+/// Navigation/runtime smoke. Uses only a synthetic local gateway key and stops
+/// the listener before exit; it never adds provider credentials or sends upstream calls.
 @MainActor
 final class NavigationSmokeTests: XCTestCase {
     func testSixNativePagesAndSettingsOpenWithoutExternalCredentials() throws {
@@ -15,11 +15,22 @@ final class NavigationSmokeTests: XCTestCase {
         XCTAssertTrue(gatewayURL.exists)
         XCTAssertEqual(gatewayURL.label, "http://127.0.0.1:3425/v1",
                        "A URL must preserve ASCII digits without locale separators")
-        let runningStatus = app.descendants(matching: .any)["gateway-status"]
-        XCTAssertTrue(runningStatus.waitForExistence(timeout: 30), "Gateway status must be visible")
-        XCTAssertTrue(runningStatus.label.contains("运行中"), "A fresh install must start the configured local gateway")
+        let gatewayStatus = app.descendants(matching: .any)["gateway-status"]
+        XCTAssertTrue(gatewayStatus.waitForExistence(timeout: 30), "Gateway status must be visible")
+        XCTAssertTrue(gatewayStatus.label.contains("已停止"), "A fresh install must wait for explicit listener activation")
         XCTAssertFalse(app.descendants(matching: .any)["gateway-state-error"].exists,
                        "Fresh launch must initialize Keychain credentials without locking the gateway")
+        let gatewayToggle = app.switches["启动或停止网关"]
+        XCTAssertTrue(gatewayToggle.waitForExistence(timeout: 5))
+        gatewayToggle.tap()
+        let running = app.descendants(matching: .any).matching(identifier: "gateway-status")
+            .matching(NSPredicate(format: "label CONTAINS %@", "运行中")).firstMatch
+        XCTAssertTrue(running.waitForExistence(timeout: 30), "The explicit toggle must start the local listener")
+        capture(app, name: "01a-gateway-running")
+        gatewayToggle.tap()
+        let stopped = app.descendants(matching: .any).matching(identifier: "gateway-status")
+            .matching(NSPredicate(format: "label CONTAINS %@", "已停止")).firstMatch
+        XCTAssertTrue(stopped.waitForExistence(timeout: 30), "The explicit toggle must stop the local listener")
 
         let pages = [("接入", "接入"), ("供应商", "供应商"), ("路由", "路由"),
                      ("治理", "治理"), ("隐私", "隐私")]

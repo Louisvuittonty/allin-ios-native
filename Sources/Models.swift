@@ -2,7 +2,8 @@ import Foundation
 
 struct GatewayConfig: Codable {
     var port: Int = 3425
-    var enabled: Bool = true
+    // Fresh installs must require an explicit user action before opening a listener.
+    var enabled: Bool = false
     var maxRequestBytes: Int = 8 * 1024 * 1024
     var timeoutSeconds: Int = 120
     var requestsPerMinute: Int = 0
