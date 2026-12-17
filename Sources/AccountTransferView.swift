@@ -23,6 +23,13 @@ struct AccountTransferView: View {
 
     private var provider: Provider? { store.state.providers.first(where: { $0.id == providerID }) }
     private var externalID: String? { provider.flatMap { APIKeyAccountTransfer.providerID(for: $0.name) } }
+    private var exportRestrictionReason: String? {
+        guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil }) else { return nil }
+        return "含账户级模型限制的密钥不能通过 Android 兼容 JSON 导出，以免导入后权限被放宽。请使用加密完整备份。"
+    }
+    private var canExport: Bool {
+        !busy && externalID != nil && provider?.accounts.isEmpty == false && exportRestrictionReason == nil
+    }
     private var importableIDs: Set<UUID> { selected.subtracting(duplicateIDs) }
     private var previewSummary: String {
         let total = imported.count
@@ -39,7 +46,10 @@ struct AccountTransferView: View {
                 Label("导出的 JSON 含未加密明文 API Key；请仅存储或分享至可信位置。建议优先使用口令加密的完整备份。", systemImage: "exclamationmark.shield.fill")
                     .font(.footnote).foregroundStyle(.orange)
                 Button("导出 \(providerName) API Key…") { confirmPlainExport = true }
-                    .disabled(busy || externalID == nil || provider?.accounts.isEmpty != false)
+                    .disabled(!canExport)
+                if let exportRestrictionReason {
+                    Text(exportRestrictionReason).font(.footnote).foregroundStyle(.orange)
+                }
                 if let exportURL {
                     ShareLink(item: exportURL) { Label("分享或存储 JSON 文件", systemImage: "square.and.arrow.up") }
                 }
@@ -132,15 +142,17 @@ struct AccountTransferView: View {
         guard let expected = externalID, let current = provider else { message = "供应商已更改。"; return }
         busy = true; defer { busy = false }
         do {
-            var keys: [(String, String, Bool)] = []
+            let keys = current.accounts.map(\.allowedModels)
+            try APIKeyAccountTransfer.validatePlainExport(allowlists: keys)
+            var keysToExport: [(String, String, Bool)] = []
             for account in current.accounts {
                 guard let secret = try SecretStore.shared.readRequired("provider-secret-\(account.secretRef)"), !secret.isEmpty else {
                     if account.enabled { throw GatewayFailure(409, "启用账户 \(account.name) 的钥匙串凭据缺失；未生成不完整导出。") }
                     continue
                 }
-                keys.append((account.name, secret, account.enabled))
+                keysToExport.append((account.name, secret, account.enabled))
             }
-            let data = try APIKeyAccountTransfer.export(providerID: expected, providerName: current.name, keys: keys)
+            let data = try APIKeyAccountTransfer.export(providerID: expected, providerName: current.name, keys: keysToExport)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("AllIn-API-Keys-\(UUID().uuidString).json")
             try data.write(to: url, options: [.atomic, .completeFileProtection])
             exportURL = url

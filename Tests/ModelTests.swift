@@ -32,6 +32,13 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid permissions fail closed at runtime")
     }
 
+    func testPlainTransferExportCannotDropAccountModelRestrictions() throws {
+        XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil]))
+        XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, []])) { error in
+            XCTAssertTrue(error.localizedDescription.contains("无法保留该权限"))
+        }
+    }
+
     func testLegacyAndroidProviderBlocksImportOnlyAPIKeys() throws {
         let legacy = Data(#"{"providers":[{"id":"openai","accounts":[],"keys":["sk-old-string-123",{"key":"sk-old-object-456","name":"disabled","off":true}]},{"id":"anthropic","accounts":[],"keys":["sk-other-provider-789"]}]}"#.utf8)
         let parsed = try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "openai")
@@ -97,6 +104,8 @@ final class ModelTests: XCTestCase {
             #"{"provider":"openai","key":"sk-test-123","type":"oauth","refresh":"refresh-secret"}"#,
             #"{"provider":"openai","key":"sk-test-123","cookie":"session-cookie"}"#,
             #"{"provider":"openai","key":"sk-test-123","token":"session-token"}"#,
+            #"{"provider":"openai","key":"sk-test-123","allowedModels":["gpt-restricted"]}"#,
+            #"{"providers":[{"id":"openai","accounts":[{"key":"sk-test-123"}],"allowedModels":{"account":["gpt-restricted"]}}]}"#,
             #"{"provider":"openai","key":"allin-secret-ref:masked123"}"#,
             #"{"provider":"openai","key":"sk-one-123","apiKey":"sk-two-456"}"#,
             #"{"provider":"openai","type":"api","token":"sk-test-123","enabled":1}"#

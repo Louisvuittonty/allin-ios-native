@@ -71,6 +71,9 @@ enum APIKeyAccountTransfer {
         scanner.whitespace()
         guard scanner.index == input.count else { throw GatewayFailure(422, "账号 JSON 含重复字段、异常嵌套或尾随数据") }
         let jsonObject = try JSONSerialization.jsonObject(with: input)
+        guard !containsModelRestrictionField(in: jsonObject) else {
+            throw GatewayFailure(422, "文件含账户级模型限制；选择性 API Key 导入无法保留该权限。请使用完整加密备份。")
+        }
         guard let root = jsonObject as? [String: Any] else {
             if let records = jsonObject as? [Any] {
                 guard supportedProviderIDs.contains(expectedProviderID) else {
@@ -126,6 +129,17 @@ enum APIKeyAccountTransfer {
         return try parseLegacyRecords(records, providerID: expectedProviderID)
     }
 
+
+    private static func containsModelRestrictionField(in value: Any) -> Bool {
+        if let object = value as? [String: Any] {
+            let fields: Set<String> = ["allowedModels", "allowed_models", "modelAllowlist", "model_allowlist"]
+            return object.contains { fields.contains($0.key) || containsModelRestrictionField(in: $0.value) }
+        }
+        if let array = value as? [Any] {
+            return array.contains { containsModelRestrictionField(in: $0) }
+        }
+        return false
+    }
 
     private static func parseLegacy(_ root: [String: Any], expectedProviderID: String) throws -> [TransferredAPIKey] {
         var records: [LegacyRecord] = []
@@ -209,8 +223,8 @@ enum APIKeyAccountTransfer {
                 result.append(try makeTransferredKey(secret: secret, label: "API Key \(result.count + 1)", enabled: true))
                 continue
             }
-            guard var object = entry.raw as? [String: Any] else {
-                throw GatewayFailure(422, "旧版账号记录必须是对象；仅 keys 列表可包含字符串")
+            if object.keys.contains(where: { ["allowedModels", "allowed_models", "modelAllowlist", "model_allowlist"].contains($0) }) {
+                throw GatewayFailure(422, "文件含账户级模型限制；选择性 API Key 导入无法保留该权限。请使用完整加密备份。")
             }
             if let ownProvider = providerNameForRecord(object), canonicalProvider(ownProvider) != providerID { continue }
 
@@ -383,6 +397,12 @@ enum APIKeyAccountTransfer {
         return TransferredAPIKey(secret: secret,
                                  label: redactedLabel(label, credentials: [secret] + additionalCredentials),
                                  enabled: enabled)
+    }
+
+    static func validatePlainExport(allowlists: [[String]?]) throws {
+        guard !allowlists.contains(where: { $0 != nil }) else {
+            throw GatewayFailure(409, "账户含模型访问限制，Android 兼容 API Key JSON 无法保留该权限；请使用加密完整备份导出。")
+        }
     }
 
     static func export(providerID: String, providerName: String, keys: [(String, String, Bool)]) throws -> Data {
