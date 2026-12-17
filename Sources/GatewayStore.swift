@@ -23,9 +23,6 @@ final class GatewayStore: ObservableObject {
                 loadedState = try JSONDecoder.allIn.decode(PersistentState.self, from: data)
             } else {
                 loadedState = PersistentState()
-                // In particular, rolling back a transaction that began without a state file
-                // must not turn the default-enabled configuration into an automatic start.
-                loadedState.gateway.enabled = false
             }
         } catch {
             var safe = PersistentState()
@@ -174,7 +171,15 @@ final class GatewayStore: ObservableObject {
             if var stopped = previousState {
                 stopped.gateway.enabled = false
                 rollbackState = try JSONEncoder.allIn.encode(stopped)
-            } else { rollbackState = original }
+            } else if let original {
+                rollbackState = original
+            } else {
+                // A restore on first launch must roll back to a durable stopped baseline,
+                // without making an ordinary fresh install default to a disabled gateway.
+                var safeDefault = PersistentState()
+                safeDefault.gateway.enabled = false
+                rollbackState = try JSONEncoder.allIn.encode(safeDefault)
+            }
             if stateDecodeFailed {
                 guard let original else { throw BackupError.malformed }
                 try io.writeFile(original, to: "state.json.corrupt-recovery-\(transactionID).bak")

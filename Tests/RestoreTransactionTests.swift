@@ -264,6 +264,35 @@ final class RestoreTransactionTests: XCTestCase {
         XCTAssertNil(f.io.secrets["provider-secret-\(f.newRef)"])
     }
 
+    func testInterruptedFirstInstallRestoreRollsBackToDurableStoppedDefault() throws {
+        let f = try Fixture()
+        f.io.files.removeValue(forKey: RestoreTransaction.stateFile)
+        var safeDefault = PersistentState()
+        safeDefault.gateway.enabled = false
+        let rollback = try JSONEncoder.allIn.encode(safeDefault)
+        var journal = RestoreJournal(transactionID: f.journal.transactionID,
+            stagedSecretRefs: f.journal.stagedSecretRefs, newSecretRefs: f.journal.newSecretRefs,
+            oldSecretRefs: f.journal.oldSecretRefs, rollbackGatewayKeyRef: f.journal.rollbackGatewayKeyRef,
+            previousStateFile: f.journal.previousStateFile, committedStateSHA256: f.journal.committedStateSHA256)
+        journal.phase = .prepared
+        journal.previousStateSHA256 = Self.hash(rollback)
+        journal.oldGatewayKeySHA256 = f.journal.oldGatewayKeySHA256
+        journal.newGatewayKeySHA256 = f.journal.newGatewayKeySHA256
+        journal.stagedSecretSHA256 = f.journal.stagedSecretSHA256
+        // Persist the safe default first, then inject failure before the restored-state write.
+        f.io.faults["writeFile:state.json:before"] = 2
+        XCTAssertThrowsError(try f.transaction.execute(journal, newState: f.newState, rollbackState: rollback,
+            oldGatewayKey: f.oldKey, newGatewayKey: f.newKey, secrets: [f.newRef: f.newSecret]))
+        try f.transaction.recover()
+        let stateData = try XCTUnwrap(f.io.files[RestoreTransaction.stateFile])
+        let restored = try JSONDecoder.allIn.decode(PersistentState.self, from: stateData)
+        XCTAssertFalse(restored.gateway.enabled)
+        XCTAssertEqual(restored.gateway.port, 3425)
+        XCTAssertEqual(f.io.secrets["gateway-key"], f.oldKey)
+        XCTAssertNil(f.io.secrets["provider-secret-\(f.newRef)"])
+        XCTAssertNil(f.io.files[RestoreTransaction.journalFile])
+    }
+
     func testMalformedNamespaceOrCountFailsBeforeMutation() throws {
         let f = try Fixture()
         let encoded = try JSONEncoder().encode(f.journal)

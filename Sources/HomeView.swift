@@ -42,6 +42,7 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("网关状态").font(.headline)
                     StatusPill(title: store.isRunning ? "运行中 · :\(store.state.gateway.port)" : "已停止", active: store.isRunning)
+                        .accessibilityIdentifier("gateway-status")
                 }
                 Spacer()
                 Toggle("网关", isOn: Binding(get: { store.isRunning }, set: { _ in store.toggleGateway() }))

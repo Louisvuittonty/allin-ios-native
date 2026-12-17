@@ -15,6 +15,9 @@ final class NavigationSmokeTests: XCTestCase {
         XCTAssertTrue(gatewayURL.exists)
         XCTAssertEqual(gatewayURL.label, "http://127.0.0.1:3425/v1",
                        "A URL must preserve ASCII digits without locale separators")
+        let runningStatus = app.descendants(matching: .any)["gateway-status"]
+        XCTAssertTrue(runningStatus.waitForExistence(timeout: 30), "Gateway status must be visible")
+        XCTAssertTrue(runningStatus.label.contains("运行中"), "A fresh install must start the configured local gateway")
         XCTAssertFalse(app.descendants(matching: .any)["gateway-state-error"].exists,
                        "Fresh launch must initialize Keychain credentials without locking the gateway")
 
