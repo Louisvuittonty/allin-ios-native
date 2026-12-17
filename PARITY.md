@@ -1,6 +1,6 @@
 # All In → iOS parity checklist
 
-## Current native port status (74 Xcode unit tests, native UI smoke, authenticated status, concurrent account affinity, and device-target build passed on the last published snapshot; feature parity incomplete)
+## Current native port status (75 Xcode unit tests, native UI smoke, authenticated status, concurrent account affinity, and device-target build passed on the latest code snapshot; feature parity incomplete)
 
 The native app has six SwiftUI tabs and a foreground-only `NWListener` gateway. Implemented surfaces include Keychain-backed API-Key accounts; safe custom headers; manual model discovery and real one-shot generation tests; explicit provider/model exposure; route groups; request/size/concurrency controls; optional approximate context budgets with fail-closed trimming of plain-text histories; request-level attempt/TTFT/observed-usage/protocol-completion diagnostics; time/provider usage filters and CSV; reversible privacy rules for keys, email, phone, ID, bank card and landline; local/LAN onboarding; PBKDF2-HMAC-SHA256 + AES-256-GCM full-config backup/restore; and common API-Key JSON migration with duplicate preview and clear unencrypted-export warning. OAuth/device sessions are excluded from transfer.
 
@@ -10,7 +10,7 @@ Follow-up CI run `50031914996` (snapshot `48b74153201028cf05f229085cd98dede64e02
 
 An optional, default-off session/account affinity control is implemented locally. It accepts explicit, bounded session/conversation/thread IDs; stores only process-keyed HMAC fingerprints; uses capacity-limited concurrent reservation leases; commits the selected target only after a successful upstream response; revalidates the account and clears mappings when routing configuration changes. Uncommitted leases expire after one minute; successful preferences expire after 30 minutes or process restart. Session identifiers are stripped from request bodies when used for local routing and never sent in headers upstream. This is not persistent vendor/OAuth conversation state.
 
-The published account-model allowlist feature passed CI `50097904025` on `a75240ff5e38309633eda6f0417aa64ffba989f7` (74 unit tests, six-page UI smoke, Simulator and unsigned device-target builds). A follow-up local hardening change blocks selective plaintext transfer import/export when model allowlists are present, since Android-compatible API-Key JSON cannot preserve those settings; that patch is pending Xcode CI.
+The account-model allowlist and transfer-safety changes passed CI `50114023522` on `bf84ceb8abea39bfda1dbd3c9f28297398fd5622`: 75 unit tests, six-page UI smoke, Simulator and unsigned device-target builds. Per-account allowlists are exact; Android-compatible plaintext import/export is refused where it would drop or bypass those restrictions. No IPA, physical-device, or live-vendor test was performed.
 
 ---
 
