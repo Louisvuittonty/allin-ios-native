@@ -27,6 +27,10 @@ struct AccountTransferView: View {
         guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil }) else { return nil }
         return "含账户级模型限制的密钥不能通过 Android 兼容 JSON 导出，以免导入后权限被放宽。请使用加密完整备份。"
     }
+    private var importRestrictionReason: String? {
+        guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil }) else { return nil }
+        return "当前供应商已有账户级模型限制；普通 API Key 导入无法明确继承权限。请在账户设置中创建密钥并选择模型范围。"
+    }
     private var canExport: Bool {
         !busy && externalID != nil && provider?.accounts.isEmpty == false && exportRestrictionReason == nil
     }
@@ -62,9 +66,12 @@ struct AccountTransferView: View {
             Section("选择性导入") {
                 Text("支持 Android All In v1，以及常见旧版 providers/accounts、插件登录和 OpenCode/Magpie API Key JSON；每文件最多 4 MiB / 1,024 条。仅解析可明确识别的 API Key；不会导入 OAuth、Cookie、设备会话或刷新凭据。重复密钥会跳过，不覆盖现有账户。")
                     .font(.footnote).foregroundStyle(.secondary)
+                if let importRestrictionReason {
+                    Text(importRestrictionReason).font(.footnote).foregroundStyle(.orange)
+                }
                 Button { showImportPicker = true } label: {
                     Label(busy ? "正在读取…" : "选择账号 JSON 文件", systemImage: "folder")
-                }.disabled(busy || externalID == nil)
+                }.disabled(busy || externalID == nil || importRestrictionReason != nil)
                 if !imported.isEmpty {
                     Text(previewSummary)
                         .font(.subheadline.weight(.medium))
@@ -111,6 +118,7 @@ struct AccountTransferView: View {
         })
     }
     @MainActor private func load(_ url: URL) async {
+        guard importRestrictionReason == nil else { message = importRestrictionReason; return }
         guard let expected = externalID else { message = "当前供应商不支持导入此格式。"; return }
         busy = true; defer { busy = false }
         let accessed = url.startAccessingSecurityScopedResource()
@@ -161,6 +169,7 @@ struct AccountTransferView: View {
     }
 
     @MainActor private func commitImport() {
+        guard importRestrictionReason == nil else { message = importRestrictionReason; return }
         guard let expected = externalID else { message = "供应商已更改；请重新预览。"; return }
         let batch = imported.filter { selected.contains($0.id) && !duplicateIDs.contains($0.id) }
         guard !batch.isEmpty else { message = "没有新账户可导入。"; return }

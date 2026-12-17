@@ -35,7 +35,11 @@ final class ModelTests: XCTestCase {
     func testPlainTransferExportCannotDropAccountModelRestrictions() throws {
         XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, []])) { error in
-            XCTAssertTrue(error.localizedDescription.contains("无法保留该权限"))
+            XCTAssertTrue((error as? GatewayFailure)?.message.contains("无法保留该权限") == true)
+        }
+        XCTAssertNoThrow(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, nil]))
+        XCTAssertThrowsError(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, ["m"]])) { error in
+            XCTAssertTrue((error as? GatewayFailure)?.message.contains("模型限制") == true)
         }
     }
 
@@ -104,7 +108,7 @@ final class ModelTests: XCTestCase {
             #"{"provider":"openai","key":"sk-test-123","type":"oauth","refresh":"refresh-secret"}"#,
             #"{"provider":"openai","key":"sk-test-123","cookie":"session-cookie"}"#,
             #"{"provider":"openai","key":"sk-test-123","token":"session-token"}"#,
-            #"{"provider":"openai","key":"sk-test-123","allowedModels":["gpt-restricted"]}"#,
+            #"{"provider":"openai","key":"sk-test-123","model_access":["gpt-restricted"]}"#,
             #"{"providers":[{"id":"openai","accounts":[{"key":"sk-test-123"}],"allowedModels":{"account":["gpt-restricted"]}}]}"#,
             #"{"provider":"openai","key":"allin-secret-ref:masked123"}"#,
             #"{"provider":"openai","key":"sk-one-123","apiKey":"sk-two-456"}"#,

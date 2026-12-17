@@ -133,7 +133,12 @@ enum APIKeyAccountTransfer {
     private static func containsModelRestrictionField(in value: Any) -> Bool {
         if let object = value as? [String: Any] {
             let fields: Set<String> = ["allowedModels", "allowed_models", "modelAllowlist", "model_allowlist"]
-            return object.contains { fields.contains($0.key) || containsModelRestrictionField(in: $0.value) }
+            return object.contains { key, child in
+                let normalized = key.lowercased().filter { $0.isLetter }
+                let looksLikeModelRestriction = normalized.contains("model") &&
+                    ["allow", "restrict", "permission", "access", "scope"].contains { normalized.contains($0) }
+                return looksLikeModelRestriction || fields.contains(key) || containsModelRestrictionField(in: child)
+            }
         }
         if let array = value as? [Any] {
             return array.contains { containsModelRestrictionField(in: $0) }
@@ -400,6 +405,12 @@ enum APIKeyAccountTransfer {
         return TransferredAPIKey(secret: secret,
                                  label: redactedLabel(label, credentials: [secret] + additionalCredentials),
                                  enabled: enabled)
+    }
+
+    static func validateImportCompatibility(existingAllowlists: [[String]?]) throws {
+        guard !existingAllowlists.contains(where: { $0 != nil }) else {
+            throw GatewayFailure(409, "当前供应商已有账户级模型限制；普通 API Key 导入不能继承该权限。请在账户设置中创建密钥并明确选择模型范围。")
+        }
     }
 
     static func validatePlainExport(allowlists: [[String]?]) throws {

@@ -207,7 +207,11 @@ final class GatewayTests: XCTestCase {
                 RouteMember(providerID: "pool", model: "premium")
             ]),
             RouteGroup(id: "denied", name: "Denied", strategy: .failover,
-                members: [RouteMember(providerID: "pool", model: "blocked")])
+                members: [RouteMember(providerID: "pool", model: "blocked")]),
+            RouteGroup(id: "manual-denied", name: "Manual denied", strategy: .manual, members: [
+                RouteMember(providerID: "pool", model: "blocked"),
+                RouteMember(providerID: "pool", model: "premium")
+            ])
         ]
         let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
             "secret-general": "key-general", "secret-premium": "key-premium", "secret-none": "key-none"
@@ -233,8 +237,12 @@ final class GatewayTests: XCTestCase {
         let (_, deniedGroupStatus) = try await call(port, "/v1/chat/completions", body: [
             "model": "group/denied", "messages": [["role": "user", "content": "fixture"]]
         ])
+        let (_, deniedManualGroupStatus) = try await call(port, "/v1/chat/completions", body: [
+            "model": "group/manual-denied", "messages": [["role": "user", "content": "fixture"]]
+        ])
         XCTAssertEqual(deniedModelStatus, 404)
         XCTAssertEqual(deniedGroupStatus, 404)
+        XCTAssertEqual(deniedManualGroupStatus, 404, "A manual group with an unauthorized first target must not fall through")
         XCTAssertEqual(upstream.requests.count, 4, "Denied models must never reach upstream")
         XCTAssertEqual(upstream.requests.compactMap { $0.headers["authorization"] }, [
             "Bearer key-general", "Bearer key-premium", "Bearer key-premium", "Bearer key-general"

@@ -468,6 +468,7 @@ final class GatewayStore: ObservableObject {
         }
         guard !entries.isEmpty, entries.count <= 1024 else { throw GatewayFailure(422, "导入账户数量无效") }
         var updated = state.providers[index]
+        try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: updated.accounts.map(\.allowedModels))
         var existingSecrets = Set<String>()
         for account in updated.accounts {
             if let value = try SecretStore.shared.readRequired("provider-secret-\(account.secretRef)"), !value.isEmpty {
