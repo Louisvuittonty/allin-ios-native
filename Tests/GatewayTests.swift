@@ -322,7 +322,9 @@ final class GatewayTests: XCTestCase {
                  accounts: [ProviderAccount(id: id + "-account", secretRef: id + "-secret")])
     }
     private func makeConfig(_ providers: [Provider]) -> GatewayRuntimeConfig {
-        var state = PersistentState(); state.providers = providers; state.privacy.enabled = false
+        var state = PersistentState()
+        state.gateway.enabled = true // Loopback server tests explicitly opt in to listener behavior.
+        state.providers = providers; state.privacy.enabled = false
         return GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway",
             secrets: Dictionary(uniqueKeysWithValues: providers.map { ($0.accounts[0].secretRef, "fixture-upstream") }))
     }
