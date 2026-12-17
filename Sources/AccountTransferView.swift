@@ -59,20 +59,9 @@ struct AccountTransferView: View {
                     Text(previewSummary)
                         .font(.subheadline.weight(.medium))
                     ForEach(imported) { entry in
-                        HStack {
-                            Toggle(isOn: Binding(get: {
-                                selected.contains(entry.id)
-                            }, set: { isOn in
-                                if isOn { selected.insert(entry.id) } else { selected.remove(entry.id) }
-                            })) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(entry.label).lineLimit(1)
-                                    Text(duplicateIDs.contains(entry.id) ? "此密钥已存在，导入时跳过" : "凭据已解析；未验证远端登录有效性")
-                                        .font(.caption).foregroundStyle(duplicateIDs.contains(entry.id) ? .secondary : .orange)
-                                }
-                            }
-                            .disabled(duplicateIDs.contains(entry.id))
-                        }
+                        AccountTransferRow(entry: entry,
+                            isDuplicate: duplicateIDs.contains(entry.id),
+                            selected: selectionBinding(for: entry.id))
                     }
                     Button("预览后导入所选 \(importableIDs.count) 条…") { confirmImport = true }
                         .disabled(busy || importableIDs.isEmpty)
@@ -102,10 +91,15 @@ struct AccountTransferView: View {
             Button("写入钥匙串并添加账户") { commitImport() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将为当前供应商添加 \(selected.subtracting(duplicateIDs).count) 条去重后的 API Key。密钥仅写入 iOS 钥匙串；不会覆盖既有账户。")
+            Text("将为当前供应商添加 \(importableIDs.count) 条去重后的 API Key。密钥仅写入 iOS 钥匙串；不会覆盖既有账户。")
         }
     }
 
+    private func selectionBinding(for id: UUID) -> Binding<Bool> {
+        Binding<Bool>(get: { selected.contains(id) }, set: { isOn in
+            if isOn { selected.insert(id) } else { selected.remove(id) }
+        })
+    }
     @MainActor private func load(_ url: URL) async {
         guard let expected = externalID else { message = "当前供应商不支持导入此格式。"; return }
         busy = true; defer { busy = false }
@@ -185,4 +179,27 @@ private func readTransferBounded(_ url: URL) throws -> Data {
         guard data.count <= limit else { throw GatewayFailure(413, "账号文件超过 4 MiB 限制") }
     }
     return data
+}
+
+
+private struct AccountTransferRow: View {
+    let entry: TransferredAPIKey
+    let isDuplicate: Bool
+    @Binding var selected: Bool
+
+    var body: some View {
+        Toggle(isOn: $selected) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.label).lineLimit(1)
+                if isDuplicate {
+                    Text("此密钥已存在，导入时跳过")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("凭据已解析；未验证远端登录有效性")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+        }
+        .disabled(isDuplicate)
+    }
 }
