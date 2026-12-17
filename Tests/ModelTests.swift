@@ -32,6 +32,75 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid permissions fail closed at runtime")
     }
 
+    func testAccountAttemptStatisticsUseCredentialBoundedCooldowns() throws {
+        var account = ProviderAccount(id: "account", secretRef: "credential-v1")
+        let start = Date(timeIntervalSince1970: 1_000)
+        account.recordAttempt(status: 200, credentialRef: "credential-v1", at: start)
+        XCTAssertEqual(account.requestCount, 1)
+        XCTAssertEqual(account.failureCount, 0)
+        XCTAssertNil(account.coolDownUntil)
+
+        account.recordAttempt(status: 429, credentialRef: "credential-v1", at: start)
+        XCTAssertEqual(account.requestCount, 2)
+        XCTAssertEqual(account.failureCount, 1)
+        XCTAssertEqual(account.coolDownUntil, start.addingTimeInterval(60))
+
+        account.recordAttempt(status: 403, credentialRef: "credential-v1", at: start.addingTimeInterval(10))
+        XCTAssertEqual(account.failureCount, 2)
+        XCTAssertEqual(account.coolDownUntil, start.addingTimeInterval(310), "Auth rejection uses a bounded five-minute cooldown")
+
+        account.recordAttempt(status: 502, credentialRef: "credential-v1", at: start.addingTimeInterval(20))
+        XCTAssertEqual(account.requestCount, 4)
+        XCTAssertEqual(account.failureCount, 3)
+        XCTAssertEqual(account.coolDownUntil, start.addingTimeInterval(310), "Unknown network outcomes count as failures but are not throttled")
+
+        account.recordAttempt(status: 429, credentialRef: "credential-v0", at: start.addingTimeInterval(30))
+        XCTAssertEqual(account.requestCount, 4, "Late responses for a replaced credential cannot mutate current counters")
+        XCTAssertEqual(account.failureCount, 3)
+        XCTAssertEqual(account.coolDownUntil, start.addingTimeInterval(310))
+        XCTAssertTrue(account.hasValidRuntimeStats)
+
+        account.requestCount = Int.max
+        account.failureCount = Int.max
+        account.recordAttempt(status: 429, credentialRef: "credential-v1", at: start)
+        XCTAssertEqual(account.requestCount, Int.max, "Long-lived counters saturate without overflow")
+        XCTAssertEqual(account.failureCount, Int.max)
+    }
+
+    func testPersistentUsageUpdatesMatchingAccountAndRedactsCredentialReference() {
+        var account = ProviderAccount(id: "account", name: "A", secretRef: "credential-v1")
+        let provider = Provider(id: "provider", name: "P", endpoint: "https://example.invalid/v1",
+                                models: ["m"], accounts: [account])
+        var state = PersistentState()
+        state.providers = [provider]
+        let at = Date(timeIntervalSince1970: 2_000)
+        state.appendUsage(UsageRecord(time: at, model: "m", provider: "P", statusCode: 429,
+            note: "explicit throttle", attemptNumber: 1, providerID: "provider", accountID: "account",
+            accountCredentialRef: "credential-v1"))
+        account = state.providers[0].accounts[0]
+        XCTAssertEqual(account.requestCount, 1)
+        XCTAssertEqual(account.failureCount, 1)
+        XCTAssertEqual(account.coolDownUntil, at.addingTimeInterval(60))
+        XCTAssertEqual(state.usage.last?.accountID, "account")
+        XCTAssertNil(state.usage.last?.accountCredentialRef, "Credential references must not enter the durable usage ledger")
+
+        state.providers[0].accounts[0].secretRef = "credential-v2"
+        state.appendUsage(UsageRecord(time: at.addingTimeInterval(1), model: "m", provider: "P", statusCode: 401,
+            attemptNumber: 2, providerID: "provider", accountID: "account", accountCredentialRef: "credential-v1"))
+        XCTAssertEqual(state.providers[0].accounts[0].requestCount, 1, "Late usage for a rotated key cannot alter its successor")
+        XCTAssertEqual(state.providers[0].accounts[0].secretRef, "credential-v2")
+        XCTAssertNil(state.usage.last?.accountCredentialRef)
+    }
+
+    func testUsageLedgerDropsCredentialReferenceButRetainsAccountAttribution() {
+        let event = UsageRecord(model: "m", provider: "P", statusCode: 429,
+            attemptNumber: 1, providerID: "provider-id", accountID: "account-id", accountCredentialRef: "credential-ref")
+        let safe = event.ledgerSafe
+        XCTAssertEqual(safe.providerID, "provider-id")
+        XCTAssertEqual(safe.accountID, "account-id")
+        XCTAssertNil(safe.accountCredentialRef)
+    }
+
     func testPlainTransferExportCannotDropAccountModelRestrictions() throws {
         XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, []])) { error in

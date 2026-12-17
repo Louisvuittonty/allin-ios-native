@@ -63,9 +63,33 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     var failureCount: Int = 0
     var coolDownUntil: Date? = nil
 
+    mutating func recordAttempt(status: Int, credentialRef: String, at date: Date) {
+        guard secretRef == credentialRef else { return }
+        requestCount = Self.saturatedIncrement(requestCount)
+        failureCount = min(requestCount, max(0, failureCount))
+        guard !(200..<300).contains(status) else { return }
+        failureCount = min(requestCount, Self.saturatedIncrement(failureCount))
+        let cooldown: TimeInterval
+        switch status {
+        case 401, 403: cooldown = 5 * 60
+        case 429: cooldown = 60
+        default: return
+        }
+        let proposed = date.addingTimeInterval(cooldown)
+        if coolDownUntil.map({ $0 < proposed }) ?? true { coolDownUntil = proposed }
+    }
+
+    private static func saturatedIncrement(_ value: Int) -> Int {
+        value == Int.max ? Int.max : max(0, value) + 1
+    }
+
     func allows(model: String) -> Bool {
         guard hasValidModelAllowlist else { return false }
         return allowedModels.map { $0.contains(model) } ?? true
+    }
+
+    var hasValidRuntimeStats: Bool {
+        requestCount >= 0 && failureCount >= 0 && failureCount <= requestCount
     }
 
     var hasValidModelAllowlist: Bool {
@@ -148,6 +172,9 @@ struct UsageRecord: Codable, Identifiable {
     var durationMs: Int = 0
     var note: String = ""
     var attemptNumber: Int? = nil
+    var providerID: String? = nil
+    var accountID: String? = nil
+    var accountCredentialRef: String? = nil
     var tokenUsageObserved: Bool? = nil
     var streamCompleted: Bool? = nil
     var timeToFirstByteMs: Int? = nil
@@ -159,6 +186,12 @@ struct UsageRecord: Codable, Identifiable {
     var safeTokenTotal: Int {
         Self.saturatedAdd(max(0, inputTokens), max(0, outputTokens))
     }
+
+    var ledgerSafe: UsageRecord {
+        var copy = self
+        copy.accountCredentialRef = nil
+        return copy
+    }
 }
 
 struct PersistentState: Codable {
@@ -168,6 +201,20 @@ struct PersistentState: Codable {
     var privacy = PrivacySettings()
     var usage: [UsageRecord] = []
     var logLines: [String] = []
+
+    mutating func appendUsage(_ record: UsageRecord) {
+        if let providerID = record.providerID, let accountID = record.accountID,
+           let credentialRef = record.accountCredentialRef,
+           let providerIndex = providers.firstIndex(where: { $0.id == providerID }),
+           let accountIndex = providers[providerIndex].accounts.firstIndex(where: {
+               $0.id == accountID && $0.secretRef == credentialRef
+           }) {
+            providers[providerIndex].accounts[accountIndex].recordAttempt(
+                status: record.statusCode, credentialRef: credentialRef, at: record.time)
+        }
+        usage.append(record.ledgerSafe)
+        if usage.count > 20_000 { usage.removeFirst(usage.count - 20_000) }
+    }
 }
 
 enum BuiltInProvider: String, CaseIterable, Identifiable {

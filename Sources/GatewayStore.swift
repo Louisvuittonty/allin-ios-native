@@ -301,6 +301,7 @@ final class GatewayStore: ObservableObject {
               Set(accounts.map(\.id)).count == accounts.count,
               accounts.allSatisfy({ (0...100).contains($0.weight) }),
               accounts.allSatisfy(\.hasValidModelAllowlist),
+              accounts.allSatisfy(\.hasValidRuntimeStats),
               accounts.allSatisfy({ !$0.enabled || !(payload.secrets[$0.secretRef] ?? "").isEmpty }),
               payload.secrets.keys.allSatisfy(refs.contains),
               payload.secrets.values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16_384 && $0.utf8.allSatisfy({ (33...126).contains($0) }) }) else {
@@ -422,7 +423,8 @@ final class GatewayStore: ObservableObject {
         guard existing != nil || allowCreate else { throw GatewayFailure(409, "供应商已被删除") }
         guard existing != nil || state.providers.count < 200 else { throw GatewayFailure(413, "供应商数量达到安全上限") }
         guard incoming.models.count <= 1000, incoming.accounts.count <= 256,
-              incoming.accounts.allSatisfy(\.hasValidModelAllowlist) else {
+              incoming.accounts.allSatisfy(\.hasValidModelAllowlist),
+              incoming.accounts.allSatisfy(\.hasValidRuntimeStats) else {
             throw GatewayFailure(422, "供应商模型或账户权限配置无效")
         }
         var next = state
@@ -458,6 +460,14 @@ final class GatewayStore: ObservableObject {
     func updateProvider(_ provider: Provider) {
         do { try commitProvider(provider, allowCreate: false) }
         catch { lastServerError = "供应商保存失败：\(error.localizedDescription)" }
+    }
+
+    func clearAccountCooldown(providerID: String, accountID: String) {
+        guard !persistenceBlocked,
+              var provider = state.providers.first(where: { $0.id == providerID }),
+              let index = provider.accounts.firstIndex(where: { $0.id == accountID }) else { return }
+        provider.accounts[index].coolDownUntil = nil
+        updateProvider(provider)
     }
 
     func importTransferredAPIKeys(_ entries: [TransferredAPIKey], providerID: String, intoProvider id: String) throws -> (added: Int, duplicates: Int) {
@@ -548,8 +558,7 @@ final class GatewayStore: ObservableObject {
     }
 
     func recordUsage(_ record: UsageRecord) {
-        state.usage.append(record)
-        if state.usage.count > 20_000 { state.usage.removeFirst(state.usage.count - 20_000) }
+        state.appendUsage(record)
         persist()
     }
 

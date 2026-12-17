@@ -279,8 +279,9 @@ actor GatewayRouter {
         return value
     }
     private func account(_ provider: Provider, model: String, config: GatewayRuntimeConfig,
-                         preferred: SessionAffinityTarget? = nil) -> ProviderAccount? {
-        let accounts = Array(usableAccounts(provider, model: model, config: config).prefix(64))
+                         preferred: SessionAffinityTarget? = nil, excluding: Set<String> = []) -> ProviderAccount? {
+        let accounts = Array(usableAccounts(provider, model: model, config: config)
+            .filter { !excluding.contains($0.id) }.prefix(64))
         if let preferred, preferred.providerID == provider.id, preferred.endpoint == provider.endpoint,
            preferred.protocolKind == provider.protocolKind,
            let account = accounts.first(where: { $0.id == preferred.accountID && $0.secretRef == preferred.secretRef }) {
@@ -431,10 +432,12 @@ actor GatewayRouter {
         }
         let start = Date()
         var localFailure = GatewayFailure(503, "no usable route")
+        var rejectedAccountIDsByProvider: [String: Set<String>] = [:]
         for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
             let preferredAccount = preferredTarget.flatMap { $0.matches(candidate.provider, model: candidate.model) ? $0 : nil }
-            guard let account = account(candidate.provider, model: candidate.model, config: config, preferred: preferredAccount),
+            guard let account = account(candidate.provider, model: candidate.model, config: config,
+                preferred: preferredAccount, excluding: rejectedAccountIDsByProvider[candidate.provider.id] ?? []),
                   let secret = config.secrets[account.secretRef] else { continue }
             let outbound: GatewayProtocol
             let urlRequest: URLRequest
@@ -474,11 +477,14 @@ actor GatewayRouter {
                 } else if [401, 403, 429].contains(outcome.status) {
                     // Explicit rejection/rate-limit invalidates this preference; unknown outcomes do not.
                     sessionAffinity.remove(affinityKey)
+                    rejectedAccountIDsByProvider[candidate.provider.id, default: []].insert(account.id)
                 }
                 if Self.mayFailover(status: outcome.status, request: document.object), index + 1 < candidates.count {
+                    localFailure = GatewayFailure(outcome.status, "explicit upstream authorization/rate rejection; no fallback succeeded")
                     await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
                         durationMs: Int(Date().timeIntervalSince(start) * 1000), note: "explicit upstream authorization/rate rejection; next route attempted",
-                        attemptNumber: index + 1, tokenUsageObserved: false, streamCompleted: false))
+                        attemptNumber: index + 1, providerID: candidate.provider.id, accountID: account.id,
+                        accountCredentialRef: account.secretRef, tokenUsageObserved: false, streamCompleted: false))
                     continue // Only explicit auth/rate rejection; never 5xx or an unknown network outcome.
                 }
                 let tokens = Self.usage(outcome.body)
@@ -490,6 +496,7 @@ actor GatewayRouter {
                 await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
                     inputTokens: tokens.0, outputTokens: tokens.1, durationMs: Int(Date().timeIntervalSince(start) * 1000),
                     note: notes.joined(separator: "; "), attemptNumber: index + 1,
+                    providerID: candidate.provider.id, accountID: account.id, accountCredentialRef: account.secretRef,
                     tokenUsageObserved: Self.tokenUsageObserved(outcome.body),
                     streamCompleted: streaming ? outcome.streamCompleted : nil,
                     timeToFirstByteMs: outcome.timeToFirstByteMs))
@@ -502,6 +509,7 @@ actor GatewayRouter {
                 await record(UsageRecord(model: model, provider: candidate.provider.name,
                     statusCode: Task.isCancelled ? 499 : 502, durationMs: Int(Date().timeIntervalSince(start) * 1000),
                     note: "upstream outcome unknown or interrupted; not replayed", attemptNumber: index + 1,
+                    providerID: candidate.provider.id, accountID: account.id, accountCredentialRef: account.secretRef,
                     tokenUsageObserved: false, streamCompleted: streaming ? false : nil,
                     timeToFirstByteMs: nil))
                 // Crossing this boundary means a request may have executed, even if no headers arrived.

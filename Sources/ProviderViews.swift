@@ -69,6 +69,12 @@ private struct ProviderCard: View {
 
     private var current: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
 
+    private func accountActivity(_ account: ProviderAccount) -> String {
+        let totals = "\(account.requestCount) 次请求 · \(account.failureCount) 次失败"
+        guard let until = account.coolDownUntil, until > Date() else { return totals }
+        return totals + " · 暂缓至 " + until.formatted(date: .omitted, time: .shortened)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack(alignment: .top, spacing: 10) {
@@ -129,6 +135,9 @@ private struct ProviderCard: View {
                                 Text(account.name).font(.subheadline)
                                 Text(account.allowedModels.map { $0.isEmpty ? "无模型权限" : "限制 \($0.count) 个模型" } ?? "全部供应商模型")
                                     .font(.caption2).foregroundStyle(.secondary)
+                                Text(accountActivity(account))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(account.coolDownUntil.map { $0 > Date() } == true ? .orange : .secondary)
                             }
                         }
                         Button { accountTarget = AccountEditorTarget(provider: current, account: account) } label: {
@@ -308,6 +317,7 @@ struct ProviderEditorView: View {
                 self.error = "无法保存钥匙串凭据。配置未保存，请重试。"; return
             }
             saved.accounts[0].secretRef = newRef
+            saved.accounts[0].coolDownUntil = nil // Cooldown belongs to the previous key.
             stagedCredentialRef = newRef
         }
         do { try store.commitProvider(saved, allowCreate: isNew) }
@@ -345,6 +355,10 @@ struct ProviderAccountEditor: View {
     }
 
     private var currentProvider: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
+    private var currentAccount: ProviderAccount? {
+        guard let account else { return nil }
+        return currentProvider.accounts.first(where: { $0.id == account.id }) ?? account
+    }
     private var modelOptions: [String] { Array(Set(currentProvider.models).union(allowedModels)).sorted() }
     private func modelBinding(_ model: String) -> Binding<Bool> {
         Binding(get: { allowedModels.contains(model) }, set: { selected in
@@ -381,10 +395,22 @@ struct ProviderAccountEditor: View {
             if let credentialError {
                 Section { Text(credentialError).font(.footnote).foregroundStyle(.red) }
             }
-            if let account {
+            if currentAccount != nil {
                 Section("运行统计") {
-                    LabeledContent("请求", value: "尚不可用")
-                    LabeledContent("失败", value: "尚不可用")
+                    LabeledContent("请求", value: "\(currentAccount?.requestCount ?? 0)")
+                    LabeledContent("失败", value: "\(currentAccount?.failureCount ?? 0)")
+                    Text("401/403 暂缓 5 分钟，429 暂缓 1 分钟；网络结果不明不会自动重试。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if let until = currentAccount?.coolDownUntil, until > Date() {
+                        LabeledContent("冷却", value: until.formatted(date: .omitted, time: .shortened))
+                        Button("清除冷却状态") {
+                            if let accountID = currentAccount?.id {
+                                store.clearAccountCooldown(providerID: provider.id, accountID: accountID)
+                            }
+                        }
+                    } else {
+                        LabeledContent("冷却", value: "未冷却")
+                    }
                 }
                 Section { Button("删除账户", role: .destructive) { deleteConfirm = true } }
             }
@@ -426,6 +452,7 @@ struct ProviderAccountEditor: View {
                 credentialError = "无法保存钥匙串凭据。账户未保存，请重试。"; return
             }
             item.secretRef = newRef
+            item.coolDownUntil = nil // A cooldown belongs to the replaced credential, not its successor.
             stagedCredentialRef = newRef
         } else if enabled {
             do {

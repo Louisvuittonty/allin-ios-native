@@ -4,6 +4,13 @@ import Network
 import Darwin
 @testable import AllInIOS
 
+private final class UsageCapture {
+    private let lock = NSLock()
+    private var rows: [UsageRecord] = []
+    func append(_ row: UsageRecord) { lock.lock(); defer { lock.unlock() }; rows.append(row) }
+    var snapshot: [UsageRecord] { lock.lock(); defer { lock.unlock() }; return rows }
+}
+
 private final class ListenerStartupProbe {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
@@ -190,6 +197,58 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-upstream")
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
     }
+    func testLoopbackCooldownSkipsOnlyThrottledAccount() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("cooldown", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "throttled", name: "Throttled", secretRef: "credential-throttled",
+                            coolDownUntil: Date().addingTimeInterval(300)),
+            ProviderAccount(id: "available", name: "Available", secretRef: "credential-available")
+        ]
+        let state = makeConfig([provider]).state
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "credential-throttled": "key-throttled", "credential-available": "key-available"
+        ])
+        let server = try await gateway(config); defer { server.stop() }
+        let (_, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+            "model": "cooldown/m", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(upstream.requests.compactMap { $0.headers["authorization"] }, ["Bearer key-available"],
+                       "A cooled account is excluded without blocking other credentials in its pool")
+    }
+
+    func testGatewayUsageEventsAreAttributedToCredentialReferenceWithoutExposingSecret() async throws {
+        let upstream = try LoopbackUpstream(mode: .reject(429)); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("usage", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "usage-account-one", name: "One", secretRef: "usage-secret-one"),
+            ProviderAccount(id: "usage-account-two", name: "Two", secretRef: "usage-secret-two")
+        ]
+        var state = makeConfig([provider]).state
+        state.groups = [RouteGroup(id: "duplicate", name: "Duplicate", strategy: .failover, members: [
+            RouteMember(providerID: "usage", model: "m"), RouteMember(providerID: "usage", model: "m")
+        ])]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "usage-secret-one": "fixture-upstream-one", "usage-secret-two": "fixture-upstream-two"
+        ])
+        let capture = UsageCapture()
+        let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+        let (_, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+            "model": "group/duplicate", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(status, 429)
+        XCTAssertEqual(upstream.requests.compactMap { $0.headers["authorization"] }, [
+            "Bearer fixture-upstream-one", "Bearer fixture-upstream-two"
+        ], "An explicit 429 skips the rejected key and may try the next key in the same pool")
+        let rows = capture.snapshot
+        XCTAssertEqual(rows.map(\.providerID), ["usage", "usage"])
+        XCTAssertEqual(rows.map(\.accountID), ["usage-account-one", "usage-account-two"])
+        XCTAssertEqual(rows.map(\.accountCredentialRef), ["usage-secret-one", "usage-secret-two"])
+        XCTAssertEqual(rows.map(\.statusCode), [429, 429])
+        XCTAssertFalse(String(describing: rows).contains("fixture-upstream"), "Usage attribution never contains API keys")
+    }
+
     func testLoopbackPerAccountModelAllowlistControlsCatalogAndEveryRouteShape() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         var provider = makeProvider("pool", port: upstream.port)
@@ -467,9 +526,10 @@ final class GatewayTests: XCTestCase {
         return GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway",
             secrets: Dictionary(uniqueKeysWithValues: providers.map { ($0.accounts[0].secretRef, "fixture-upstream") }))
     }
-    private func gateway(_ config: GatewayRuntimeConfig) async throws -> GatewayHTTPServer {
+    private func gateway(_ config: GatewayRuntimeConfig,
+                         usage: @escaping (UsageRecord) async -> Void = { _ in }) async throws -> GatewayHTTPServer {
         let probe = ListenerStartupProbe()
-        let server = try GatewayHTTPServer(port: 0, configuration: { config }, usage: { _ in }, status: { running, message in
+        let server = try GatewayHTTPServer(port: 0, configuration: { config }, usage: usage, status: { running, message in
             if running || message != nil { probe.complete(running: running, message: message) }
         })
         try server.start()
