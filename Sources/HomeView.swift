@@ -50,6 +50,7 @@ struct HomeView: View {
             if let error = store.lastServerError, !error.isEmpty {
                 Label(error, systemImage: "exclamationmark.circle.fill")
                     .font(.footnote).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("gateway-state-error")
             }
             Rectangle().fill(.primary.opacity(0.08)).frame(height: 1)
             VStack(alignment: .leading, spacing: 7) {

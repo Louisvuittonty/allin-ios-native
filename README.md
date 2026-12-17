@@ -8,6 +8,8 @@ This remains an early native milestone, not a 1:1 replica. Implemented surfaces 
 
 Still missing or incomplete versus Android: provider-specific OAuth/device sessions, refresh and vendor service adapters; WorkBuddy tasks, check-in and quota; Codex/Copilot native compatibility; full Responses/streaming tool-image-reasoning fidelity; image/audio/video; complete model capability/account-affinity/governance parity. All 22 gateway regressions and all 12 context-budget tests passed in that run; this is not proof of end-to-end vendor compatibility or crash-recovery completeness. **No IPA has been produced or approved.** See [`PARITY.md`](PARITY.md). No real subscription, paid API, live provider login, or physical device has been verified.
 
+The subsequent navigation run `49961232452` also passed, but local OCR of its homepage screenshot found a Keychain-lock error. Stronger Keychain read/write and startup-state assertions are now being added; the CI pass is not yet a gateway usability claim.
+
 The UI deliberately does not expose fake sign-in or reward-claim buttons. A generic API Key entry is not equivalent to the Android provider OAuth integrations.
 
 ## iOS runtime boundary

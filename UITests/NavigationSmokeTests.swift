@@ -11,6 +11,8 @@ final class NavigationSmokeTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.navigationBars["All In"].waitForExistence(timeout: 20))
         capture(app, name: "01-home")
+        XCTAssertFalse(app.descendants(matching: .any)["gateway-state-error"].exists,
+                       "Fresh launch must initialize Keychain credentials without locking the gateway")
 
         let pages = [("接入", "接入"), ("供应商", "供应商"), ("路由", "路由"),
                      ("治理", "治理"), ("隐私", "隐私")]

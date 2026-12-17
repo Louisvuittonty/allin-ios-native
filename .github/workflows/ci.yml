@@ -26,13 +26,13 @@ jobs:
       - name: Generate project
         run: xcodegen generate --spec project.yml
       - name: Build iOS Simulator app
-        run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+        run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- build
       - name: Run unit tests
         timeout-minutes: 10
         run: |
           set +e
           set -o pipefail
-          xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/AllInIOS.xcresult" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$RUNNER_TEMP/xcode-test.log"
+          xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/AllInIOS.xcresult" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test 2>&1 | tee "$RUNNER_TEMP/xcode-test.log"
           status=$?
           printf '%s\n' "$status" > "$RUNNER_TEMP/xcode-test.exit"
           exit "$status"
@@ -48,7 +48,7 @@ jobs:
         timeout-minutes: 10
         run: |
           set -o pipefail
-          xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOSUI -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/AllInIOSUI.xcresult" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$RUNNER_TEMP/xcode-ui.log"
+          xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOSUI -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/AllInIOSUI.xcresult" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- test 2>&1 | tee "$RUNNER_TEMP/xcode-ui.log"
           xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/AllInIOSUI.xcresult" --format json | tee "$RUNNER_TEMP/ui-summary.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("failedTests",0)==0 and d.get("passedTests",0)>0 and d.get("result")=="Passed" else 1)'
       - name: Export UI evidence
         if: always()
