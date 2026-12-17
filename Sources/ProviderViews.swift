@@ -71,7 +71,8 @@ private struct ProviderCard: View {
 
     private func accountActivity(_ account: ProviderAccount) -> String {
         let rate = account.requestLimitPerMinute.map { " · 上限 \($0)/分" } ?? ""
-        let totals = "\(account.requestCount) 次请求 · \(account.failureCount) 次失败\(rate)"
+        let concurrency = account.maxConcurrentRequests.map { " · 并发≤\($0)" } ?? ""
+        let totals = "\(account.requestCount) 次请求 · \(account.failureCount) 次失败\(rate)\(concurrency)"
         guard let until = account.coolDownUntil, until > Date() else { return totals }
         return totals + " · 暂缓至 " + until.formatted(date: .omitted, time: .shortened)
     }
@@ -345,6 +346,7 @@ struct ProviderAccountEditor: View {
     @State private var restrictModels: Bool
     @State private var allowedModels: Set<String>
     @State private var rpmLimit: String
+    @State private var concurrentLimit: String
     @State private var deleteConfirm = false
     @State private var credentialError: String?
 
@@ -355,6 +357,7 @@ struct ProviderAccountEditor: View {
         _restrictModels = State(initialValue: account?.allowedModels != nil)
         _allowedModels = State(initialValue: Set(account?.allowedModels ?? []))
         _rpmLimit = State(initialValue: String(account?.requestLimitPerMinute ?? 0))
+        _concurrentLimit = State(initialValue: String(account?.maxConcurrentRequests ?? 0))
     }
 
     private var currentProvider: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
@@ -395,10 +398,14 @@ struct ProviderAccountEditor: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            Section("账户速率") {
+            Section("账户速率与并发") {
                 TextField("每分钟请求上限（0 表示不限）", text: $rpmLimit)
                     .keyboardType(.numberPad).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Text("按每个 API Key 单独统计滚动 60 秒窗口；达到上限时本地返回 429，并尝试其他可用账户。应用重启后窗口重置；范围为 0–10,000。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                TextField("同时请求上限（0 表示不限）", text: $concurrentLimit)
+                    .keyboardType(.numberPad).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("每个凭据单独限制正在处理的请求数；达到上限时优先尝试同供应商其他账户，否则本地返回 429。仅在应用进程运行期间生效；范围为 0–32。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if let credentialError {
@@ -455,6 +462,16 @@ struct ProviderAccountEditor: View {
         item.requestLimitPerMinute = parsedLimit == 0 ? nil : parsedLimit
         guard item.hasValidRateLimit else {
             credentialError = "账户每分钟请求上限无效。"
+            return
+        }
+        let concurrencyText = concurrentLimit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedConcurrency = Int(concurrencyText), (0...32).contains(parsedConcurrency) else {
+            credentialError = "账户同时请求上限必须是 0–32 的整数。"
+            return
+        }
+        item.maxConcurrentRequests = parsedConcurrency == 0 ? nil : parsedConcurrency
+        guard item.hasValidConcurrencyLimit else {
+            credentialError = "账户同时请求上限无效。"
             return
         }
         item.allowedModels = restrictModels ? allowedModels.sorted() : nil

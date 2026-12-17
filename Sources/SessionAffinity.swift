@@ -206,11 +206,13 @@ private struct RoutingFingerprint: Codable {
         let coolDownUntil: Date?
         let allowedModels: [String]?
         let requestLimitPerMinute: Int?
+        let maxConcurrentRequests: Int?
         init(_ account: ProviderAccount) {
             id = account.id; secretRef = account.secretRef; enabled = account.enabled
             weight = account.weight; coolDownUntil = account.coolDownUntil
             allowedModels = account.allowedModels?.sorted()
             requestLimitPerMinute = account.requestLimitPerMinute
+            maxConcurrentRequests = account.maxConcurrentRequests
         }
     }
     struct ProviderFingerprint: Codable {

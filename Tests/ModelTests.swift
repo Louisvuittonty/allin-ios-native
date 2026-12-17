@@ -18,6 +18,7 @@ final class ModelTests: XCTestCase {
         let decoded = try JSONDecoder().decode(ProviderAccount.self, from: legacy)
         XCTAssertNil(decoded.allowedModels, "Missing allowlist preserves legacy unrestricted behavior")
         XCTAssertNil(decoded.requestLimitPerMinute, "Missing per-account RPM preserves legacy unlimited behavior")
+        XCTAssertNil(decoded.maxConcurrentRequests, "Missing concurrency cap preserves legacy unlimited behavior")
         XCTAssertTrue(decoded.allows(model: "any-model"))
 
         var restricted = ProviderAccount(id: "restricted", name: "Restricted")
@@ -39,6 +40,13 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(restricted.hasValidRateLimit, "Zero is represented by nil/unlimited, not a saved numeric cap")
         restricted.requestLimitPerMinute = 10_001
         XCTAssertFalse(restricted.hasValidRateLimit)
+        XCTAssertTrue(restricted.hasValidConcurrencyLimit)
+        restricted.maxConcurrentRequests = 1
+        XCTAssertTrue(restricted.hasValidConcurrencyLimit)
+        restricted.maxConcurrentRequests = 0
+        XCTAssertFalse(restricted.hasValidConcurrencyLimit, "Zero is represented by nil/unlimited")
+        restricted.maxConcurrentRequests = 33
+        XCTAssertFalse(restricted.hasValidConcurrencyLimit)
         XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid allowlists remain fail-closed")
     }
 
@@ -121,10 +129,12 @@ final class ModelTests: XCTestCase {
     }
 
     func testPlainTransferExportCannotDropAccountModelRestrictions() throws {
-        XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil], requestLimits: [nil, nil]))
+        XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil], requestLimits: [nil, nil], concurrencyLimits: [nil, nil]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil], requestLimits: [60]))
-        XCTAssertNoThrow(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, nil], requestLimits: [nil]))
+        XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil], concurrencyLimits: [2]))
+        XCTAssertNoThrow(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, nil], requestLimits: [nil], concurrencyLimits: [nil]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil], requestLimits: [60]))
+        XCTAssertThrowsError(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil], concurrencyLimits: [2]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, []])) { error in
             XCTAssertTrue((error as? GatewayFailure)?.message.contains("无法保留该权限") == true)
         }
@@ -202,6 +212,8 @@ final class ModelTests: XCTestCase {
             #"{"provider":"openai","key":"sk-test-123","model_access":["gpt-restricted"]}"#,
             #"{"provider":"openai","key":"sk-test-123","request_limit_per_minute":60}"#,
             #"{"provider":"openai","key":"sk-test-123","accountRpm":60}"#,
+            #"{"provider":"openai","key":"sk-test-123","maxConcurrentRequests":2}"#,
+            #"{"provider":"openai","key":"sk-test-123","account_concurrency_limit":2}"#,
             #"{"providers":[{"id":"openai","accounts":[{"key":"sk-test-123"}],"allowedModels":{"account":["gpt-restricted"]}}]}"#,
             #"{"provider":"openai","key":"allin-secret-ref:masked123"}"#,
             #"{"provider":"openai","key":"sk-one-123","apiKey":"sk-two-456"}"#,
@@ -281,7 +293,7 @@ final class ModelTests: XCTestCase {
     func testEncryptedBackupRoundTripsWithoutExposingCredentials() throws {
         var state = PersistentState()
         state.gateway.enabled = false
-        let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17)
+        let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17, maxConcurrentRequests: 2)
         state.providers = [Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
         let first = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
@@ -296,6 +308,7 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.state.providers, payload.state.providers)
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.allowedModels, ["m"])
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.requestLimitPerMinute, 17)
+        XCTAssertEqual(opened.state.providers.first?.accounts.first?.maxConcurrentRequests, 2)
         XCTAssertFalse(opened.state.gateway.enabled)
     }
 
@@ -421,6 +434,16 @@ final class ModelTests: XCTestCase {
         let changedLimitConfiguration = store.observeConfiguration(enabled: true, providers: [changedLimit], groups: [])
         XCTAssertNotEqual(changedLimitConfiguration, limitedConfiguration)
         XCTAssertNil(store.target(for: rateKey, now: 2051), "Changing account RPM must retire old session targets")
+        var concurrencyStore = SessionAffinityStore()
+        var cappedProvider = provider; cappedProvider.accounts[0].maxConcurrentRequests = 1
+        let cappedConfiguration = concurrencyStore.observeConfiguration(enabled: true, providers: [cappedProvider], groups: [])
+        let cappedKey = try XCTUnwrap(concurrencyStore.key(headers: ["x-session-id": "concurrency-change"], body: [:], protocolKind: .chat, model: "p/m"))
+        let cappedReservation = try XCTUnwrap(concurrencyStore.reserve(cappedKey, configuration: cappedConfiguration, now: 2060, proposedTarget: { target }).0)
+        concurrencyStore.bind(cappedReservation, target: target, configuration: cappedConfiguration, now: 2060)
+        var changedConcurrency = cappedProvider; changedConcurrency.accounts[0].maxConcurrentRequests = 2
+        let changedConcurrencyConfiguration = concurrencyStore.observeConfiguration(enabled: true, providers: [changedConcurrency], groups: [])
+        XCTAssertNotEqual(changedConcurrencyConfiguration, cappedConfiguration)
+        XCTAssertNil(concurrencyStore.target(for: cappedKey, now: 2061), "Changing account concurrency cap retires old session targets")
         let pendingKey = try XCTUnwrap(store.key(headers: ["x-session-id": "pending"], body: [:], protocolKind: .chat, model: "p/m"))
         let owner = try XCTUnwrap(store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2100, proposedTarget: { target }).0)
         let joined = try XCTUnwrap(store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2101).0)

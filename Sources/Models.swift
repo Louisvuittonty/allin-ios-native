@@ -60,6 +60,8 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     /// A present list is an exact allowlist; an empty list grants no inference models.
     var allowedModels: [String]? = nil
     var requestLimitPerMinute: Int? = nil
+    /// `nil` preserves legacy behavior: no per-credential in-flight cap.
+    var maxConcurrentRequests: Int? = nil
     var requestCount: Int = 0
     var failureCount: Int = 0
     var coolDownUntil: Date? = nil
@@ -91,6 +93,10 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
 
     var hasValidRateLimit: Bool {
         requestLimitPerMinute.map { (1...10_000).contains($0) } ?? true
+    }
+
+    var hasValidConcurrencyLimit: Bool {
+        maxConcurrentRequests.map { (1...32).contains($0) } ?? true
     }
 
     var hasValidRuntimeStats: Bool {

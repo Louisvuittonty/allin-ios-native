@@ -72,7 +72,7 @@ enum APIKeyAccountTransfer {
         guard scanner.index == input.count else { throw GatewayFailure(422, "账号 JSON 含重复字段、异常嵌套或尾随数据") }
         let jsonObject = try JSONSerialization.jsonObject(with: input)
         guard !containsUnsupportedAccountPolicyField(in: jsonObject) else {
-            throw GatewayFailure(422, "文件含账户级模型或速率限制；选择性 API Key 导入无法保留该策略。请使用完整加密备份。")
+            throw GatewayFailure(422, "文件含账户级模型、速率或并发限制；选择性 API Key 导入无法保留该策略。请使用完整加密备份。")
         }
         guard let root = jsonObject as? [String: Any] else {
             if let records = jsonObject as? [Any] {
@@ -141,7 +141,10 @@ enum APIKeyAccountTransfer {
                     "accountrequestlimitperminute", "accountrequestsperminute", "peraccountrequestlimit",
                     "peraccountrequestsperminute", "peraccountrpm", "accountrpm", "ratelimitperminute",
                     "perminutelimit", "rpmlimit", "rpm"].contains(normalized)
-                return looksLikeModelRestriction || looksLikeRateLimit || fields.contains(key) ||
+                let looksLikeConcurrencyLimit = ["maxconcurrentrequests", "accountmaxconcurrentrequests",
+                    "accountconcurrencylimit", "peraccountconcurrency", "concurrentrequestlimit",
+                    "maxinflightrequests", "maxinflightperaccount"].contains(normalized)
+                return looksLikeModelRestriction || looksLikeRateLimit || looksLikeConcurrencyLimit || fields.contains(key) ||
                     containsUnsupportedAccountPolicyField(in: child)
             }
         }
@@ -412,15 +415,19 @@ enum APIKeyAccountTransfer {
                                  enabled: enabled)
     }
 
-    static func validateImportCompatibility(existingAllowlists: [[String]?], requestLimits: [Int?] = []) throws {
-        guard !existingAllowlists.contains(where: { $0 != nil }) && !requestLimits.contains(where: { $0 != nil }) else {
-            throw GatewayFailure(409, "当前供应商已有账户级模型限制或每分钟速率限制；普通 API Key 导入不能继承该策略。请在账户设置中创建密钥并明确配置。")
+    static func validateImportCompatibility(existingAllowlists: [[String]?], requestLimits: [Int?] = [],
+                                             concurrencyLimits: [Int?] = []) throws {
+        guard !existingAllowlists.contains(where: { $0 != nil }) && !requestLimits.contains(where: { $0 != nil }) &&
+                !concurrencyLimits.contains(where: { $0 != nil }) else {
+            throw GatewayFailure(409, "当前供应商已有账户级模型、速率或并发限制；普通 API Key 导入不能继承该策略。请在账户设置中创建密钥并明确配置。")
         }
     }
 
-    static func validatePlainExport(allowlists: [[String]?], requestLimits: [Int?] = []) throws {
-        guard !allowlists.contains(where: { $0 != nil }) && !requestLimits.contains(where: { $0 != nil }) else {
-            throw GatewayFailure(409, "账户含模型或每分钟速率限制；Android 兼容 API Key JSON 无法保留该权限，请使用加密完整备份导出。")
+    static func validatePlainExport(allowlists: [[String]?], requestLimits: [Int?] = [],
+                                    concurrencyLimits: [Int?] = []) throws {
+        guard !allowlists.contains(where: { $0 != nil }) && !requestLimits.contains(where: { $0 != nil }) &&
+                !concurrencyLimits.contains(where: { $0 != nil }) else {
+            throw GatewayFailure(409, "账户含模型、每分钟速率或并发限制；Android 兼容 API Key JSON 无法保留该权限，请使用加密完整备份导出。")
         }
     }
 

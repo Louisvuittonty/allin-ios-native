@@ -242,10 +242,16 @@ private struct AccountRateWindowKey: Hashable {
     let credentialRef: String
 }
 
+private struct AccountLoadKey: Hashable {
+    let providerID: String
+    let accountID: String
+    let credentialRef: String
+}
+
 /// Actor isolation covers admission, account selection, and load counters across suspended I/O.
 actor GatewayRouter {
     private var nextIndex: [String: Int] = [:]
-    private var accountLoad: [String: Int] = [:]
+    private var accountLoad: [AccountLoadKey: Int] = [:]
     private var providerLoad: [String: Int] = [:]
     private var accountRequestArrivals: [AccountRateWindowKey: AccountRequestWindow] = [:]
     private var active = 0
@@ -254,6 +260,16 @@ actor GatewayRouter {
 
     private func rateWindowKey(_ provider: Provider, _ account: ProviderAccount) -> AccountRateWindowKey {
         AccountRateWindowKey(providerID: provider.id, accountID: account.id, credentialRef: account.secretRef)
+    }
+
+    private func accountLoadKey(_ provider: Provider, _ account: ProviderAccount) -> AccountLoadKey {
+        AccountLoadKey(providerID: provider.id, accountID: account.id, credentialRef: account.secretRef)
+    }
+
+    private func accountConcurrencyAvailable(_ provider: Provider, _ account: ProviderAccount) -> Bool {
+        guard let limit = account.maxConcurrentRequests else { return true }
+        guard account.hasValidConcurrencyLimit else { return false }
+        return accountLoad[accountLoadKey(provider, account), default: 0] < limit
     }
 
     private func accountRateAllowed(_ provider: Provider, account: ProviderAccount, reserve: Bool) -> Bool {
@@ -345,7 +361,7 @@ actor GatewayRouter {
     private func account(_ provider: Provider, model: String, config: GatewayRuntimeConfig,
                          preferred: SessionAffinityTarget? = nil, excluding: Set<String> = []) -> ProviderAccount? {
         let accounts = Array(usableAccounts(provider, model: model, config: config)
-            .filter { !excluding.contains($0.id) }.prefix(64))
+            .filter { !excluding.contains($0.id) && accountConcurrencyAvailable(provider, $0) }.prefix(64))
         if let preferred, preferred.providerID == provider.id, preferred.endpoint == provider.endpoint,
            preferred.protocolKind == provider.protocolKind,
            let account = accounts.first(where: { $0.id == preferred.accountID && $0.secretRef == preferred.secretRef }) {
@@ -500,9 +516,17 @@ actor GatewayRouter {
         for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
             let preferredAccount = preferredTarget.flatMap { $0.matches(candidate.provider, model: candidate.model) ? $0 : nil }
+            let excluded = rejectedAccountIDsByProvider[candidate.provider.id] ?? []
             guard let account = account(candidate.provider, model: candidate.model, config: config,
-                preferred: preferredAccount, excluding: rejectedAccountIDsByProvider[candidate.provider.id] ?? []),
-                  let secret = config.secrets[account.secretRef] else { continue }
+                preferred: preferredAccount, excluding: excluded),
+                  let secret = config.secrets[account.secretRef] else {
+                let eligible = usableAccounts(candidate.provider, model: candidate.model, config: config)
+                    .filter { !excluded.contains($0.id) }
+                if !eligible.isEmpty && eligible.allSatisfy({ !accountConcurrencyAvailable(candidate.provider, $0) }) {
+                    localFailure = GatewayFailure(429, "all eligible accounts reached their concurrent request limit")
+                }
+                continue
+            }
             let outbound: GatewayProtocol
             let urlRequest: URLRequest
             do {
@@ -530,8 +554,10 @@ actor GatewayRouter {
                 localFailure = GatewayFailure(429, "account reached its per-minute request limit")
                 continue
             }
-            accountLoad[account.id, default: 0] += 1; providerLoad[candidate.provider.id, default: 0] += 1
-            defer { release(account: account.id, provider: candidate.provider.id) }
+            accountLoad[accountLoadKey(candidate.provider, account), default: 0] += 1
+            let activeAccountLoadKey = accountLoadKey(candidate.provider, account)
+            providerLoad[candidate.provider.id, default: 0] += 1
+            defer { release(account: activeAccountLoadKey, provider: candidate.provider.id) }
             do {
                 let outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
                                                 privacy: privacy, cors: responseHeaders, writer: writer)
@@ -588,7 +614,7 @@ actor GatewayRouter {
         }
         throw localFailure
     }
-    private func release(account: String, provider: String) {
+    private func release(account: AccountLoadKey, provider: String) {
         accountLoad[account] = max(0, accountLoad[account, default: 0] - 1)
         providerLoad[provider] = max(0, providerLoad[provider, default: 0] - 1)
         if accountLoad[account] == 0 { accountLoad.removeValue(forKey: account) }

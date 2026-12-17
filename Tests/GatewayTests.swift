@@ -221,6 +221,60 @@ final class GatewayTests: XCTestCase {
         ])
     }
 
+    func testLoopbackPerAccountConcurrencyCapMovesTrafficToOtherCredential() async throws {
+        let upstream = try LoopbackUpstream(mode: .json, holdResponseOpen: true); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("concurrent", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "capped", name: "Capped", secretRef: "secret-capped", maxConcurrentRequests: 1),
+            ProviderAccount(id: "backup", name: "Backup", secretRef: "secret-backup")
+        ]
+        var state = makeConfig([provider]).state
+        state.providers = [provider]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "secret-capped": "key-capped", "secret-backup": "key-backup"
+        ])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        let body: [String: Any] = ["model": "concurrent/m", "messages": [["role": "user", "content": "fixture"]]]
+        let first = Task { try await call(port, "/v1/chat/completions", body: body) }
+        let deadline = Date().addingTimeInterval(3)
+        while upstream.requestCount < 1 && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(upstream.requestCount, 1, "First upstream request should occupy the capped credential")
+        let second = Task { try await call(port, "/v1/chat/completions", body: body) }
+        let secondDeadline = Date().addingTimeInterval(3)
+        while upstream.requestCount < 2 && Date() < secondDeadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        upstream.releaseResponse()
+        let firstResult = try await first.value
+        let secondResult = try await second.value
+        XCTAssertEqual(firstResult.1, 200)
+        XCTAssertEqual(secondResult.1, 200, "A full account should hand off to another usable account")
+        XCTAssertEqual(Set(upstream.requests.compactMap { $0.headers["authorization"] }),
+                       ["Bearer key-capped", "Bearer key-backup"])
+        XCTAssertEqual(upstream.requestCount, 2)
+    }
+
+    func testLoopbackPerAccountConcurrencyCapReturns429WhenOnlyCredentialIsBusy() async throws {
+        let upstream = try LoopbackUpstream(mode: .json, holdResponseOpen: true); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("single-concurrent", port: upstream.port)
+        provider.accounts = [ProviderAccount(id: "only", name: "Only", secretRef: "secret-only", maxConcurrentRequests: 1)]
+        var state = makeConfig([provider]).state
+        state.providers = [provider]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: ["secret-only": "key-only"])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        let body: [String: Any] = ["model": "single-concurrent/m", "messages": [["role": "user", "content": "fixture"]]]
+        let first = Task { try await call(port, "/v1/chat/completions", body: body) }
+        let deadline = Date().addingTimeInterval(3)
+        while upstream.requestCount < 1 && Date() < deadline { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(upstream.requestCount, 1)
+        let (_, limitedStatus) = try await call(port, "/v1/chat/completions", body: body)
+        XCTAssertEqual(limitedStatus, 429)
+        XCTAssertEqual(upstream.requestCount, 1, "The rejected request must not reach upstream")
+        upstream.releaseResponse()
+        let firstResult = try await first.value
+        XCTAssertEqual(firstResult.1, 200)
+    }
+
     func testLoopbackPerAccountRequestRateLimitReturns429WhenAllKeysAreAtCapacity() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         var provider = makeProvider("full", port: upstream.port)
