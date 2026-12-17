@@ -353,7 +353,7 @@ enum APIKeyAccountTransfer {
     private static func redactingCredential(in text: String, secret: String) -> String {
         var safe = text.replacingOccurrences(of: secret, with: "[已隐藏凭据]")
         let keyPrefix = String(secret.prefix(8))
-        if secret.count >= 8 && (safe.contains(keyPrefix) || (safe.count >= 4 && secret.count >= safe.count && secret.contains(safe))) {
+        if secret.count >= 8 && safe.contains(keyPrefix) {
             safe = "[已隐藏凭据]"
         }
         return safe
