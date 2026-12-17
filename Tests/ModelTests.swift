@@ -147,8 +147,42 @@ final class ModelTests: XCTestCase {
         XCTAssertThrowsError(try PrivacySession.validate(settings))
     }
 
+    func testSessionAffinityUsesOnlyExplicitBoundedIDsAndScopesDigest() throws {
+        var store = SessionAffinityStore()
+        let headers = ["X-Session-ID": "  conversation-secret-123  "]
+        let chat = try XCTUnwrap(store.key(headers: headers, body: [:], protocolKind: .chat, model: "p/m"))
+        XCTAssertEqual(chat.count, 64)
+        XCTAssertFalse(chat.contains("conversation-secret-123"))
+        XCTAssertEqual(store.key(headers: ["x-session-id": "conversation-secret-123"], body: [:], protocolKind: .chat, model: "p/m"), chat)
+        XCTAssertNotEqual(store.key(headers: headers, body: [:], protocolKind: .messages, model: "p/m"), chat)
+        XCTAssertNotEqual(store.key(headers: headers, body: [:], protocolKind: .chat, model: "p/other"), chat)
+        XCTAssertNotNil(store.key(headers: [:], body: ["metadata": ["thread_id": "thread-7"]], protocolKind: .responses, model: "m"))
+        XCTAssertNil(store.key(headers: [:], body: ["messages": [["content": "prompt-session-999"]]], protocolKind: .chat, model: "m"))
+        XCTAssertNil(store.key(headers: ["x-session-id": String(repeating: "a", count: 513)], body: [:], protocolKind: .chat, model: "m"))
+        XCTAssertNil(store.key(headers: ["x-session-id": "bad\nvalue"], body: [:], protocolKind: .chat, model: "m"))
+    }
+
+    func testSessionAffinityExpiresAndClearsOnRoutingConfigurationChange() throws {
+        var store = SessionAffinityStore()
+        let account = ProviderAccount(id: "a", name: "A", secretRef: "secret-a")
+        let provider = Provider(id: "p", name: "P", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])
+        let fingerprint = store.observeConfiguration(enabled: true, providers: [provider], groups: [])
+        let key = try XCTUnwrap(store.key(headers: ["x-session-id": "s"], body: [:], protocolKind: .chat, model: "p/m"))
+        let target = SessionAffinityTarget(providerID: "p", endpoint: provider.endpoint, protocolKind: .openAI,
+            model: "m", accountID: "a", secretRef: "secret-a")
+        store.bind(key, target: target, configuration: fingerprint, now: 10)
+        XCTAssertEqual(store.target(for: key, now: 20), target)
+        XCTAssertNil(store.target(for: key, now: 1821), "A mapping must expire after 30 minutes of inactivity")
+        store.bind(key, target: target, configuration: fingerprint, now: 2000)
+        var changed = provider; changed.accounts[0].enabled = false
+        let next = store.observeConfiguration(enabled: true, providers: [changed], groups: [])
+        XCTAssertNotEqual(next, fingerprint)
+        XCTAssertNil(store.target(for: key, now: 2001), "Configuration edits must retire old session targets")
+    }
+
     func testLegacyGatewayConfigWithoutEnabledFieldPreservesExistingDefault() throws {
         let config = try JSONDecoder.allIn.decode(GatewayConfig.self, from: Data("{}".utf8))
         XCTAssertTrue(config.enabled, "Persisted legacy configs retain their pre-existing activation behavior")
+        XCTAssertFalse(config.sessionAffinityEnabled, "Session affinity must be opt-in when decoding existing configs")
     }
 }

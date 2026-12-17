@@ -198,6 +198,12 @@ struct SettingsView: View {
                 ))
                 Text("纯模型名可能在多个供应商中重复；关闭时客户端应使用 providerID/model 或 group/ID。")
                     .font(.footnote).foregroundStyle(.secondary)
+                Toggle("同一会话尽量使用同一账号", isOn: Binding(
+                    get: { store.state.gateway.sessionAffinityEnabled },
+                    set: { value in store.updateGateway { $0.sessionAffinityEnabled = value } }
+                ))
+                Text("仅在请求明确提供受限 session / conversation / thread ID 时生效。账号会重新校验；状态仅保存在内存，最多 1024 条、30 分钟过期，配置变化或重启后清除。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section("密钥与网络") {
                 Button("重新生成网关密钥", systemImage: "key.horizontal") { confirmRotate = true }

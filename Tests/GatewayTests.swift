@@ -225,6 +225,49 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(object["availableModels"] as? Int, 1)
     }
 
+    func testLoopbackSessionAffinityReusesOnlyExplicitSessionAccount() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("pool", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "a", name: "A", secretRef: "secret-a"),
+            ProviderAccount(id: "b", name: "B", secretRef: "secret-b")
+        ]
+        var state = makeConfig([provider]).state
+        state.gateway.sessionAffinityEnabled = true
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway",
+            secrets: ["secret-a": "upstream-a", "secret-b": "upstream-b"])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        let body: [String: Any] = ["model": "pool/m", "messages": [["role": "user", "content": "fixture"]]]
+        for session in ["conversation-A", "conversation-B", "conversation-A", "conversation-C", "conversation-D"] {
+            let (_, status) = try await call(port, "/v1/chat/completions", body: body, sessionID: session)
+            XCTAssertEqual(status, 200)
+        }
+        let authorization = upstream.requests.compactMap { $0.headers["authorization"] }
+        XCTAssertEqual(authorization, ["Bearer upstream-a", "Bearer upstream-b", "Bearer upstream-a", "Bearer upstream-a", "Bearer upstream-b"])
+        XCTAssertTrue(upstream.requests.allSatisfy { $0.headers["x-session-id"] == nil }, "Session identifiers must not be forwarded to providers")
+    }
+
+    func testLoopbackSessionAffinityDisabledPreservesExistingWeightedRotation() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("pool", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "a", name: "A", secretRef: "secret-a"),
+            ProviderAccount(id: "b", name: "B", secretRef: "secret-b")
+        ]
+        let state = makeConfig([provider]).state // Default-off remains exactly the old per-request behavior.
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway",
+            secrets: ["secret-a": "upstream-a", "secret-b": "upstream-b"])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        let body: [String: Any] = ["model": "pool/m", "messages": [["role": "user", "content": "fixture"]]]
+        for _ in 0..<2 {
+            let (_, status) = try await call(port, "/v1/chat/completions", body: body, sessionID: "same-session")
+            XCTAssertEqual(status, 200)
+        }
+        XCTAssertEqual(upstream.requests.compactMap { $0.headers["authorization"] }, ["Bearer upstream-a", "Bearer upstream-b"])
+    }
+
     func testLoopbackAuthManagementAndModelAllowlistNeverHitUpstream() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         let provider = makeProvider("p", port: upstream.port)
@@ -414,9 +457,11 @@ final class GatewayTests: XCTestCase {
         request.httpBody = try JSONSerialization.data(withJSONObject: ["model": model, "stream": stream, "messages": [["role": "user", "content": "fixture"]]])
         return request
     }
-    private func call(_ port: UInt16, _ path: String, body: [String: Any]? = nil, key: String? = "fixture-gateway") async throws -> (Data, Int) {
+    private func call(_ port: UInt16, _ path: String, body: [String: Any]? = nil,
+                      key: String? = "fixture-gateway", sessionID: String? = nil) async throws -> (Data, Int) {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)" + path)!, timeoutInterval: 5)
         if let key { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "X-Session-ID") }
         if let body { request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: body); request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)

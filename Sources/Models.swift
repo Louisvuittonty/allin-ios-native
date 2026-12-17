@@ -13,10 +13,12 @@ struct GatewayConfig: Codable {
     var reserveOutputTokens: Int = 4096
     var maxOutputTokens: Int = 0
     var keepRecentMessages: Int = 12
+    var sessionAffinityEnabled: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case port, enabled, maxRequestBytes, timeoutSeconds, requestsPerMinute, maxConcurrentRequests
         case allowBareModelNames, maxContextTokens, reserveOutputTokens, maxOutputTokens, keepRecentMessages
+        case sessionAffinityEnabled
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -32,6 +34,7 @@ struct GatewayConfig: Codable {
         reserveOutputTokens = min(200_000, max(0, try values.decodeIfPresent(Int.self, forKey: .reserveOutputTokens) ?? 4096))
         maxOutputTokens = min(2_000_000, max(0, try values.decodeIfPresent(Int.self, forKey: .maxOutputTokens) ?? 0))
         keepRecentMessages = min(500, max(0, try values.decodeIfPresent(Int.self, forKey: .keepRecentMessages) ?? 12))
+        sessionAffinityEnabled = try values.decodeIfPresent(Bool.self, forKey: .sessionAffinityEnabled) ?? false
         if maxContextTokens > 0 {
             let ceiling = maxContextTokens - 1
             reserveOutputTokens = min(reserveOutputTokens, ceiling)

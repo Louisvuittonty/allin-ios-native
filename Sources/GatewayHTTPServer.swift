@@ -223,6 +223,7 @@ actor GatewayRouter {
     private var providerLoad: [String: Int] = [:]
     private var active = 0
     private var arrivals: [TimeInterval] = []
+    private var sessionAffinity = SessionAffinityStore()
 
     func usableAccounts(_ provider: Provider, config: GatewayRuntimeConfig) -> [ProviderAccount] {
         provider.accounts.filter {
@@ -230,7 +231,7 @@ actor GatewayRouter {
             !(config.secrets[$0.secretRef] ?? "").isEmpty
         }
     }
-    func resolve(_ model: String, config: GatewayRuntimeConfig) -> [ResolvedTarget] {
+    func resolve(_ model: String, config: GatewayRuntimeConfig, advanceGroup: Bool = true) -> [ResolvedTarget] {
         let state = config.state
         func target(_ member: RouteMember) -> ResolvedTarget? {
             guard member.enabled, let p = state.providers.first(where: { $0.id == member.providerID }),
@@ -249,7 +250,8 @@ actor GatewayRouter {
             switch group.strategy {
             case .manual, .failover: return members
             case .roundRobin:
-                let i = advance("group/" + group.id, count: members.count)
+                let key = "group/" + group.id
+                let i = advanceGroup ? advance(key, count: members.count) : nextIndex[key, default: 0] % members.count
                 return Array(members[i...]) + Array(members[..<i])
             case .leastLoad:
                 return members.enumerated().sorted {
@@ -276,8 +278,14 @@ actor GatewayRouter {
         if nextIndex.count > 4096 { nextIndex = [key: (value + 1) % count] }
         return value
     }
-    private func account(_ provider: Provider, config: GatewayRuntimeConfig) -> ProviderAccount? {
+    private func account(_ provider: Provider, config: GatewayRuntimeConfig,
+                         preferred: SessionAffinityTarget? = nil) -> ProviderAccount? {
         let accounts = Array(usableAccounts(provider, config: config).prefix(64))
+        if let preferred, preferred.providerID == provider.id, preferred.endpoint == provider.endpoint,
+           preferred.protocolKind == provider.protocolKind,
+           let account = accounts.first(where: { $0.id == preferred.accountID && $0.secretRef == preferred.secretRef }) {
+            return account
+        }
         let total = accounts.reduce(0) { $0 + min(100, $1.weight) }
         guard total > 0 else { return nil }
         var index = advance("account/" + provider.id, count: total)
@@ -372,8 +380,29 @@ actor GatewayRouter {
         if cors["Access-Control-Allow-Origin"] != nil, config.state.gateway.maxContextTokens > 0 {
             responseHeaders["Access-Control-Expose-Headers"] = "X-AllIn-Context-Estimate, X-AllIn-Context-Dropped, X-AllIn-Context-Trimmed"
         }
-        let candidates = resolve(model, config: config)
-        guard !candidates.isEmpty else { throw GatewayFailure(404, "model not found or no usable account") }
+        let affinityConfiguration = sessionAffinity.observeConfiguration(enabled: config.state.gateway.sessionAffinityEnabled,
+            providers: config.state.providers, groups: config.state.groups)
+        let affinityKey = config.state.gateway.sessionAffinityEnabled
+            ? sessionAffinity.key(headers: request.headers, body: document.object, protocolKind: inbound, model: model) : nil
+        var preferredTarget = sessionAffinity.target(for: affinityKey, now: ProcessInfo.processInfo.systemUptime)
+        var candidates = resolve(model, config: config, advanceGroup: preferredTarget == nil)
+        if let cachedTarget = preferredTarget {
+            if let preferredIndex = candidates.firstIndex(where: { cachedTarget.matches($0.provider, model: $0.model) }),
+               usableAccounts(candidates[preferredIndex].provider, config: config).contains(where: {
+                   $0.id == cachedTarget.accountID && $0.secretRef == cachedTarget.secretRef
+               }) {
+                let preferred = candidates.remove(at: preferredIndex)
+                candidates.insert(preferred, at: 0)
+            } else {
+                sessionAffinity.remove(affinityKey)
+                preferredTarget = nil
+                candidates = resolve(model, config: config, advanceGroup: true)
+            }
+        }
+        guard !candidates.isEmpty else {
+            sessionAffinity.remove(affinityKey)
+            throw GatewayFailure(404, "model not found or no usable account")
+        }
         var privacy = PrivacySession(settings: config.state.privacy)
         let redacted: [String: Any]
         do { redacted = try privacy.redactRequest(document.object) }
@@ -387,7 +416,9 @@ actor GatewayRouter {
         var localFailure = GatewayFailure(503, "no usable route")
         for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
-            guard let account = account(candidate.provider, config: config), let secret = config.secrets[account.secretRef] else { continue }
+            let preferredAccount = preferredTarget.flatMap { $0.matches(candidate.provider, model: candidate.model) ? $0 : nil }
+            guard let account = account(candidate.provider, config: config, preferred: preferredAccount),
+                  let secret = config.secrets[account.secretRef] else { continue }
             let outbound: GatewayProtocol
             let urlRequest: URLRequest
             do {
@@ -409,6 +440,15 @@ actor GatewayRouter {
             do {
                 let outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
                                                 privacy: privacy, cors: responseHeaders, writer: writer)
+                if (200..<300).contains(outcome.status), let affinityKey {
+                    sessionAffinity.bind(affinityKey, target: SessionAffinityTarget(providerID: candidate.provider.id,
+                        endpoint: candidate.provider.endpoint, protocolKind: candidate.provider.protocolKind,
+                        model: candidate.model, accountID: account.id, secretRef: account.secretRef),
+                        configuration: affinityConfiguration, now: ProcessInfo.processInfo.systemUptime)
+                } else if [401, 403, 429].contains(outcome.status) {
+                    // Explicit rejection/rate-limit invalidates this preference; unknown outcomes do not.
+                    sessionAffinity.remove(affinityKey)
+                }
                 if Self.mayFailover(status: outcome.status, request: document.object), index + 1 < candidates.count {
                     await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
                         durationMs: Int(Date().timeIntervalSince(start) * 1000), note: "explicit upstream authorization/rate rejection; next route attempted",
