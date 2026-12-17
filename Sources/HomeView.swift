@@ -56,7 +56,8 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 7) {
                 Label("本机 API 地址", systemImage: "network")
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                Text("http://127.0.0.1:\(store.state.gateway.port)/v1")
+                Text(verbatim: "http://127.0.0.1:\(store.state.gateway.port)/v1")
+                    .accessibilityIdentifier("gateway-local-url")
                     .font(.system(.body, design: .monospaced).weight(.medium))
                     .textSelection(.enabled).lineLimit(1).minimumScaleFactor(0.7)
                 Text("局域网客户端请将 127.0.0.1 替换为本机局域网地址。")

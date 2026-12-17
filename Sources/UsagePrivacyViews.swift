@@ -215,7 +215,7 @@ struct PrivacyView: View {
                     Toggle("居民身份证号", isOn: binding(\.maskNationalIDs)).tint(.green)
                     Toggle("银行卡号", isOn: binding(\.maskBankCards)).tint(.green)
                     Toggle("固定电话", isOn: binding(\.maskLandlines)).tint(.green)
-                    Text("银行卡识别为 13–19 位数字串。号码如未完整输入边界，可能按安全规则拒绝识别。")
+                    Text("银行卡规则匹配 16–19 位连续数字串；不代表已验证卡号有效性。输入不满足数字边界时不会匹配。")
                         .font(.caption).foregroundStyle(.secondary)
                 }.glassCard()
 

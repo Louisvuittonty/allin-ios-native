@@ -54,12 +54,12 @@ struct AccessView: View {
                 SectionHeading(title: "连接你的客户端", subtitle: "Chat Completions · Responses · Messages")
                 VStack(alignment: .leading, spacing: 14) {
                     Label("API Base URL", systemImage: "link").font(.headline)
-                    Text(baseURL).font(.system(.subheadline, design: .monospaced))
+                        Text(verbatim: baseURL).font(.system(.subheadline, design: .monospaced))
                         .textSelection(.enabled).lineLimit(2)
                     if let lanIPv4 {
                         Label("局域网接入", systemImage: "wifi")
                             .font(.headline)
-                        Text("http://\(lanIPv4):\(store.state.gateway.port)/v1")
+                        Text(verbatim: "http://\(lanIPv4):\(store.state.gateway.port)/v1")
                             .font(.system(.subheadline, design: .monospaced))
                             .textSelection(.enabled).lineLimit(2)
                         Button {

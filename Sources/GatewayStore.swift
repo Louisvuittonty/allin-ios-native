@@ -18,20 +18,22 @@ final class GatewayStore: ObservableObject {
         try? FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
         let restoreRecovered = Self.recoverInterruptedRestore()
         var loadedState: PersistentState
-        if FileManager.default.fileExists(atPath: LocalPaths.state.path) {
-            do {
-                let data = try Data(contentsOf: LocalPaths.state)
+        do {
+            if let data = try GatewayRestoreIO().readFile(RestoreTransaction.stateFile) {
                 loadedState = try JSONDecoder.allIn.decode(PersistentState.self, from: data)
-            } catch {
-                var safe = PersistentState()
-                safe.gateway.enabled = false
-                loadedState = safe
-                persistenceBlocked = true
-                stateDecodeFailed = true
-                lastServerError = "配置读取失败，已保留原文件且禁止覆盖；请先恢复备份。"
+            } else {
+                loadedState = PersistentState()
+                // In particular, rolling back a transaction that began without a state file
+                // must not turn the default-enabled configuration into an automatic start.
+                loadedState.gateway.enabled = false
             }
-        } else {
-            loadedState = PersistentState()
+        } catch {
+            var safe = PersistentState()
+            safe.gateway.enabled = false
+            loadedState = safe
+            persistenceBlocked = true
+            stateDecodeFailed = true
+            lastServerError = "配置读取失败，已保留原文件且禁止覆盖；请先恢复备份。"
         }
         if !restoreRecovered {
             restoreRecoveryBlocked = true
@@ -42,9 +44,10 @@ final class GatewayStore: ObservableObject {
         state = loadedState
         let loadedKey: String
         do {
-            if let key = try SecretStore.shared.readRequired("gateway-key"), !key.isEmpty {
+            if let key = try SecretStore.shared.readRequired("gateway-key") {
+                guard !key.isEmpty else { throw RestoreTransactionError.blocked }
                 loadedKey = key
-            } else {
+            } else if restoreRecovered && !stateDecodeFailed {
                 let generated = Self.makeKey()
                 guard SecretStore.shared.write(generated, for: "gateway-key") else {
                     loadedKey = ""
@@ -54,6 +57,10 @@ final class GatewayStore: ObservableObject {
                     return
                 }
                 loadedKey = generated
+            } else {
+                // A missing key during recovery is not permission to create a replacement.
+                loadedKey = ""
+                persistenceBlocked = true
             }
         } catch {
             loadedKey = ""
@@ -135,258 +142,101 @@ final class GatewayStore: ObservableObject {
 
     func restoreBackupPayload(_ payload: EncryptedBackupPayload) throws {
         guard !restoreRecoveryBlocked else { throw BackupError.rollbackFailed }
-        let stateWasCorrupt = stateDecodeFailed
-        let corruptOriginal: Data? = stateWasCorrupt ? (try? Data(contentsOf: LocalPaths.state)) : nil
-        // A validated backup is also the recovery path for a damaged configuration file.
+        let transaction = Self.makeRestoreTransaction()
+        do { try transaction.requireNoJournal() }
+        catch { lockRestore(); throw BackupError.rollbackFailed }
+
         var restored = payload.state
         restored.gateway.enabled = false
         try Self.validateBackupPayload(payload, state: restored)
-        var stagedSecrets: [String: String] = [:]
         let transactionID = UUID().uuidString.lowercased()
+        var stagedSecrets: [String: String] = [:]
         for providerIndex in restored.providers.indices {
             for accountIndex in restored.providers[providerIndex].accounts.indices {
                 let oldRef = restored.providers[providerIndex].accounts[accountIndex].secretRef
-                let newRef = "restore-\(transactionID)-\(UUID().uuidString.lowercased())"
-                restored.providers[providerIndex].accounts[accountIndex].secretRef = newRef
-                if let secret = payload.secrets[oldRef] { stagedSecrets[newRef] = secret }
+                let ref = "restore-\(transactionID)-\(UUID().uuidString.lowercased())"
+                restored.providers[providerIndex].accounts[accountIndex].secretRef = ref
+                if let secret = payload.secrets[oldRef] { stagedSecrets[ref] = secret }
             }
         }
-        var rewrittenPayload = payload
-        rewrittenPayload.state = restored
-        rewrittenPayload.secrets = stagedSecrets
-        try Self.validateBackupPayload(rewrittenPayload, state: restored)
-        let stateData = try JSONEncoder.allIn.encode(restored)
-        if stateWasCorrupt {
-            guard let corruptOriginal else { throw BackupError.malformed }
-            let recovery = LocalPaths.state.appendingPathExtension("corrupt-recovery-\(transactionID).bak")
-            do { try corruptOriginal.write(to: recovery, options: [.atomic, .completeFileProtection]) }
-            catch { throw BackupError.rollbackFailed }
-        }
-        let oldRefs = Set(state.providers.flatMap { $0.accounts.map(\.secretRef) })
-        guard let oldGatewayKey = try SecretStore.shared.readRequired("gateway-key"), !oldGatewayKey.isEmpty else {
-            throw BackupError.derivationFailed
-        }
-        let originalState = state
-        let previousStateURL = LocalPaths.restoreStateBackup(transactionID)
-        let hadStateFile = FileManager.default.fileExists(atPath: LocalPaths.state.path)
-        if hadStateFile {
-            guard let bytes = stateWasCorrupt ? corruptOriginal : (try? Data(contentsOf: LocalPaths.state)) else {
-                throw BackupError.malformed
-            }
-            try bytes.write(to: previousStateURL, options: [.atomic, .completeFileProtection])
-        }
-        let newRefs = Set(restored.providers.flatMap { $0.accounts.map(\.secretRef) })
-        let stagedRefs = Set(stagedSecrets.keys)
-        let rollbackKeyRef = "restore-rollback-\(transactionID)"
-        let journal = RestoreJournal(transactionID: transactionID, stagedSecretRefs: Array(stagedRefs),
-            newSecretRefs: Array(newRefs), oldSecretRefs: Array(oldRefs), rollbackGatewayKeyRef: rollbackKeyRef,
-            previousStateFile: hadStateFile ? previousStateURL.lastPathComponent : nil,
-            committedStateSHA256: SHA256.hash(data: stateData).map { String(format: "%02x", $0) }.joined())
+        let rewritten = EncryptedBackupPayload(state: restored, gatewayKey: payload.gatewayKey, secrets: stagedSecrets)
+        try Self.validateBackupPayload(rewritten, state: restored)
+        let newState = try JSONEncoder.allIn.encode(restored)
+        let io = GatewayRestoreIO()
+        // All subsequent IO failures are uncertain: stop and refuse another transaction even
+        // when the journal write itself reports an error after an atomic replacement.
+        lockRestore()
         do {
-            try JSONEncoder.allIn.encode(journal).write(to: LocalPaths.restoreJournal, options: [.atomic, .completeFileProtection])
-        } catch {
-            try? FileManager.default.removeItem(at: previousStateURL)
-            throw error
-        }
-        guard SecretStore.shared.write(oldGatewayKey, for: rollbackKeyRef) else {
-            try? FileManager.default.removeItem(at: LocalPaths.restoreJournal)
-            try? FileManager.default.removeItem(at: previousStateURL)
-            throw BackupError.derivationFailed
-        }
-
-        do {
-            // Persist a stopped version before changing credentials; the durable journal can roll back
-            // either side of the atomic state replacement after process termination.
-            if !stateWasCorrupt {
-                var stopped = state
+            let original = try io.readFile(RestoreTransaction.stateFile)
+            let previousState = original.flatMap { try? JSONDecoder.allIn.decode(PersistentState.self, from: $0) }
+            let oldRefs = Set((previousState ?? state).providers.flatMap { $0.accounts.map(\.secretRef) })
+            let rollbackState: Data?
+            if var stopped = previousState {
                 stopped.gateway.enabled = false
-                try JSONEncoder.allIn.encode(stopped).write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
-                state = stopped
+                rollbackState = try JSONEncoder.allIn.encode(stopped)
+            } else { rollbackState = original }
+            if stateDecodeFailed {
+                guard let original else { throw BackupError.malformed }
+                try io.writeFile(original, to: "state.json.corrupt-recovery-\(transactionID).bak")
             }
-            listenerGeneration = UUID()
-            server?.stop(); server = nil; isRunning = false
-            for (ref, secret) in stagedSecrets {
-                let key = "provider-secret-\(ref)"
-                guard SecretStore.shared.write(secret, for: key) else { throw BackupError.derivationFailed }
+            guard let oldKey = try io.readSecret("gateway-key"), !oldKey.isEmpty else {
+                throw BackupError.rollbackFailed
             }
-            guard SecretStore.shared.write(payload.gatewayKey, for: "gateway-key") else { throw BackupError.derivationFailed }
-            try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
-            try stateData.write(to: LocalPaths.state, options: .atomic)
+            var journal = RestoreJournal(transactionID: transactionID,
+                stagedSecretRefs: stagedSecrets.keys.sorted(),
+                newSecretRefs: restored.providers.flatMap { $0.accounts.map(\.secretRef) }.sorted(),
+                oldSecretRefs: oldRefs.sorted(), rollbackGatewayKeyRef: "restore-rollback-\(transactionID)",
+                previousStateFile: rollbackState == nil ? nil : "restore-state-\(transactionID).bak",
+                committedStateSHA256: Self.restoreDigest(newState))
+            journal.phase = .prepared
+            journal.previousStateSHA256 = rollbackState.map(Self.restoreDigest)
+            journal.oldGatewayKeySHA256 = Self.restoreDigest(Data(oldKey.utf8))
+            journal.newGatewayKeySHA256 = Self.restoreDigest(Data(payload.gatewayKey.utf8))
+            journal.stagedSecretSHA256 = stagedSecrets.mapValues { Self.restoreDigest(Data($0.utf8)) }
+            try transaction.execute(journal, newState: newState, rollbackState: rollbackState,
+                oldGatewayKey: oldKey, newGatewayKey: payload.gatewayKey, secrets: stagedSecrets)
         } catch {
-            // An atomic rename can succeed immediately before an I/O error is reported.
-            // If the committed file is byte-for-byte the prepared state, keep its staged keys.
-            listenerGeneration = UUID()
-            server?.stop(); server = nil; isRunning = false
-            if (try? Data(contentsOf: LocalPaths.state)) == stateData {
-                state = restored
-                gatewayKey = payload.gatewayKey
-                persistenceBlocked = false
-                stateDecodeFailed = false
-                lastServerError = nil
-                if !Self.finalizeCommittedRestore(journal) {
-                    persistenceBlocked = true
-                    restoreRecoveryBlocked = true
-                    state.gateway.enabled = false
-                    lastServerError = "配置已提交，但钥匙串清理尚未确认；网关已锁定。重新启动应用后将重试恢复。"
-                }
-                return
-            }
-            let gatewayRolledBack = SecretStore.shared.write(oldGatewayKey, for: "gateway-key")
-            let stagedRemoved = stagedRefs.reduce(true) { SecretStore.shared.delete("provider-secret-\($1)") && $0 }
-            if !gatewayRolledBack || !stagedRemoved {
-                persistenceBlocked = true
-                state.gateway.enabled = false
-                lastServerError = "备份恢复失败且钥匙串回滚无法确认；为避免凭据错配，网关已保持停止。"
-                throw BackupError.rollbackFailed
-            }
-            let rollbackFile: Data?
-            if stateWasCorrupt { rollbackFile = corruptOriginal }
-            else {
-                var safeState = originalState
-                safeState.gateway.enabled = false
-                rollbackFile = try? JSONEncoder.allIn.encode(safeState)
-            }
-            var durableRollback = rollbackFile != nil
-            do {
-                if let rollbackFile {
-                    try rollbackFile.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
-                    durableRollback = (try Data(contentsOf: LocalPaths.state)) == rollbackFile
-                } else if !hadStateFile {
-                    try FileManager.default.removeItem(at: LocalPaths.state)
-                    durableRollback = !FileManager.default.fileExists(atPath: LocalPaths.state.path)
-                }
-            } catch { durableRollback = false }
-            guard durableRollback, SecretStore.shared.delete(rollbackKeyRef) else {
-                persistenceBlocked = true
-                restoreRecoveryBlocked = true
-                state.gateway.enabled = false
-                lastServerError = "恢复失败；原配置或钥匙串回滚日志仍保留，网关已锁定，请重新启动应用重试恢复。"
-                throw BackupError.rollbackFailed
-            }
-            do {
-                try FileManager.default.removeItem(at: LocalPaths.restoreJournal)
-                try? FileManager.default.removeItem(at: previousStateURL)
-            } catch {
-                persistenceBlocked = true
-                restoreRecoveryBlocked = true
-                state.gateway.enabled = false
-                lastServerError = "恢复回滚已写入，但事务日志清理失败；网关已锁定，重新启动应用后将重试。"
-                throw BackupError.rollbackFailed
-            }
-            state = originalState
-            state.gateway.enabled = false
-            persistenceBlocked = stateWasCorrupt
-            stateDecodeFailed = stateWasCorrupt
-            throw error
+            // No destructive speculative rollback. Startup replays the durable phase; callers
+            // cannot overwrite a pending journal, including after a failed rollback/cleanup.
+            lastServerError = "恢复事务尚未确认；配置、凭据和日志已保留，网关已锁定。请重新启动应用重试恢复。"
+            throw BackupError.rollbackFailed
         }
         state = restored
         gatewayKey = payload.gatewayKey
         persistenceBlocked = false
+        restoreRecoveryBlocked = false
         stateDecodeFailed = false
         lastServerError = nil
-        if !Self.finalizeCommittedRestore(journal) {
-            persistenceBlocked = true
-            restoreRecoveryBlocked = true
-            state.gateway.enabled = false
-            lastServerError = "配置已恢复，但旧钥匙串凭据清理尚未完成；网关已锁定，重新启动应用后将重试。"
-            return
+    }
+
+    private func lockRestore() {
+        listenerGeneration = UUID()
+        server?.stop(); server = nil; isRunning = false
+        state.gateway.enabled = false
+        persistenceBlocked = true
+        restoreRecoveryBlocked = true
+        lastServerError = "恢复事务无法确认，网关已停止且禁止覆盖恢复日志。请重新启动应用重试恢复。"
+    }
+
+    nonisolated private static func restoreDigest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func makeRestoreTransaction() -> RestoreTransaction {
+        RestoreTransaction(io: GatewayRestoreIO(), digest: restoreDigest) { data, journal in
+            guard let decoded = try? JSONDecoder.allIn.decode(PersistentState.self, from: data),
+                  !decoded.gateway.enabled, decoded.providers.count <= 200 else { return false }
+            let accounts = decoded.providers.flatMap(\.accounts)
+            let refs = accounts.map(\.secretRef)
+            let required = Set(accounts.filter(\.enabled).map(\.secretRef))
+            return refs.count <= 512 && Set(refs).count == refs.count &&
+                Set(refs) == Set(journal.newSecretRefs) && required.isSubset(of: Set(journal.stagedSecretRefs))
         }
     }
 
     private static func recoverInterruptedRestore() -> Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: LocalPaths.restoreJournal.path) else { return true }
-        guard let journalData = try? Data(contentsOf: LocalPaths.restoreJournal),
-              let journal = try? JSONDecoder.allIn.decode(RestoreJournal.self, from: journalData),
-              journal.transactionID.utf8.count == 36, UUID(uuidString: journal.transactionID) != nil,
-              journal.committedStateSHA256.count == 64,
-              journal.committedStateSHA256.utf8.allSatisfy({ byte in
-                  (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
-              }),
-              journal.rollbackGatewayKeyRef == "restore-rollback-\(journal.transactionID)",
-              journal.stagedSecretRefs.allSatisfy({ $0.hasPrefix("restore-\(journal.transactionID)-") }),
-              Set(journal.stagedSecretRefs).isSubset(of: Set(journal.newSecretRefs)),
-              Set(journal.newSecretRefs).count == journal.newSecretRefs.count,
-              Set(journal.oldSecretRefs).count == journal.oldSecretRefs.count,
-              journal.newSecretRefs.count <= 512, journal.oldSecretRefs.count <= 512,
-              journal.stagedSecretRefs.count <= 512,
-              journal.previousStateFile == nil || journal.previousStateFile == "restore-state-\(journal.transactionID).bak"
-        else { return false }
-        let committed: Bool
-        if let raw = try? Data(contentsOf: LocalPaths.state),
-           SHA256.hash(data: raw).map({ String(format: "%02x", $0) }).joined() == journal.committedStateSHA256,
-           let state = try? JSONDecoder.allIn.decode(PersistentState.self, from: raw) {
-            let refs = Set(state.providers.flatMap { $0.accounts.map(\.secretRef) })
-            committed = Set(journal.newSecretRefs).isSubset(of: refs)
-        } else { committed = false }
-
-        if committed {
-            guard let activeGateway = try? SecretStore.shared.readRequired("gateway-key"), !activeGateway.isEmpty else { return false }
-            for ref in journal.stagedSecretRefs {
-                do {
-                    guard let secret = try SecretStore.shared.readRequired("provider-secret-\(ref)"), !secret.isEmpty else { return false }
-                } catch { return false }
-            }
-            for ref in journal.oldSecretRefs where !Set(journal.newSecretRefs).contains(ref) {
-                guard SecretStore.shared.delete("provider-secret-\(ref)") else { return false }
-            }
-        } else {
-            for ref in journal.stagedSecretRefs {
-                guard SecretStore.shared.delete("provider-secret-\(ref)") else { return false }
-            }
-            do {
-                if let oldKey = try SecretStore.shared.readRequired(journal.rollbackGatewayKeyRef), !oldKey.isEmpty {
-                    guard SecretStore.shared.write(oldKey, for: "gateway-key") else { return false }
-                } else {
-                    // The rollback item is absent only if the process terminated before creating it.
-                    guard let active = try SecretStore.shared.readRequired("gateway-key"), !active.isEmpty else { return false }
-                }
-            } catch { return false }
-            if let filename = journal.previousStateFile,
-               filename.hasPrefix("restore-state-"), filename.hasSuffix(".bak") {
-                let backup = LocalPaths.support.appendingPathComponent(filename)
-                guard let original = try? Data(contentsOf: backup) else { return false }
-                let rollbackBytes: Data
-                if var previous = try? JSONDecoder.allIn.decode(PersistentState.self, from: original) {
-                    previous.gateway.enabled = false
-                    guard let safe = try? JSONEncoder.allIn.encode(previous) else { return false }
-                    rollbackBytes = safe
-                } else {
-                    // Preserve an already-corrupt state for user recovery; it cannot auto-start.
-                    rollbackBytes = original
-                }
-                do { try rollbackBytes.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection]) }
-                catch { return false }
-                guard (try? Data(contentsOf: LocalPaths.state)) == rollbackBytes else { return false }
-            } else if journal.previousStateFile == nil {
-                try? fm.removeItem(at: LocalPaths.state)
-            }
-        }
-        guard SecretStore.shared.delete(journal.rollbackGatewayKeyRef) else { return false }
-        do {
-            try fm.removeItem(at: LocalPaths.restoreJournal)
-            if let name = journal.previousStateFile { try? fm.removeItem(at: LocalPaths.support.appendingPathComponent(name)) }
-            return true
-        } catch { return false }
-    }
-
-    private static func finalizeCommittedRestore(_ journal: RestoreJournal) -> Bool {
-        let fm = FileManager.default
-        guard let raw = try? Data(contentsOf: LocalPaths.state),
-              SHA256.hash(data: raw).map({ String(format: "%02x", $0) }).joined() == journal.committedStateSHA256 else { return false }
-        guard let activeGateway = try? SecretStore.shared.readRequired("gateway-key"), !activeGateway.isEmpty else { return false }
-        for ref in journal.stagedSecretRefs {
-            guard let secret = try? SecretStore.shared.readRequired("provider-secret-\(ref)"), !secret.isEmpty else { return false }
-        }
-        for ref in journal.oldSecretRefs where !Set(journal.newSecretRefs).contains(ref) {
-            guard SecretStore.shared.delete("provider-secret-\(ref)") else { return false }
-        }
-        guard SecretStore.shared.delete(journal.rollbackGatewayKeyRef) else { return false }
-        do {
-            try fm.removeItem(at: LocalPaths.restoreJournal)
-            if let name = journal.previousStateFile { try? fm.removeItem(at: LocalPaths.support.appendingPathComponent(name)) }
-            return true
-        } catch { return false }
+        do { try makeRestoreTransaction().recover(); return true }
+        catch { return false }
     }
 
     private static func validateBackupPayload(_ payload: EncryptedBackupPayload, state: PersistentState) throws {
@@ -529,6 +379,10 @@ final class GatewayStore: ObservableObject {
     }
 
     func saveProvider(_ incoming: Provider, apiKey: String) {
+        guard !persistenceBlocked && !restoreRecoveryBlocked else {
+            lastServerError = "配置或恢复事务已锁定，供应商凭据未更改。"
+            return
+        }
         var provider = incoming
         if provider.accounts.isEmpty { provider.accounts = [ProviderAccount(name: "API Key", enabled: apiKey.isEmpty ? false : true)] }
         var oldRef: String?
@@ -544,7 +398,8 @@ final class GatewayStore: ObservableObject {
         }
         do { try commitProvider(provider, allowCreate: true) }
         catch {
-            if let stagedRef { _ = SecretStore.shared.delete("provider-secret-\(stagedRef)") }
+            // A commit with unreadable read-back may already reference this staged key.
+            if let stagedRef, !persistenceBlocked { _ = SecretStore.shared.delete("provider-secret-\(stagedRef)") }
             lastServerError = "供应商保存失败：\(error.localizedDescription)"
             return
         }
@@ -563,7 +418,11 @@ final class GatewayStore: ObservableObject {
             try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
             try encoded.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
         } catch {
-            if (try? Data(contentsOf: LocalPaths.state)) != encoded { throw error }
+            let originalError = error
+            let durable: Data?
+            do { durable = try GatewayRestoreIO().readFile(RestoreTransaction.stateFile) }
+            catch { lockRestore(); throw RestoreTransactionError.blocked }
+            if durable != encoded { throw originalError }
         }
         state = next
         appendLog("已保存供应商：\(incoming.name)")
@@ -627,19 +486,26 @@ final class GatewayStore: ObservableObject {
             try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
             try encoded.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
         } catch {
-            if (try? Data(contentsOf: LocalPaths.state)) == encoded {
+            let originalError = error
+            let durable: Data?
+            do { durable = try GatewayRestoreIO().readFile(RestoreTransaction.stateFile) }
+            catch {
+                lockRestore() // Preserve all isolated additions if state commit cannot be inspected.
+                throw GatewayFailure(500, "账户提交状态无法读取；凭据已保留，网关已锁定。")
+            }
+            if durable == encoded {
                 state = nextState
                 return (additions.count, duplicates)
             }
             let rolledBack = written.reversed().reduce(true) { SecretStore.shared.delete($1) && $0 }
             if !rolledBack {
-                persistenceBlocked = true
                 state = oldState
+                lockRestore()
                 lastServerError = "账户导入中途失败；钥匙串清理状态不确定，网关已保持停止以避免凭据错配。"
                 throw GatewayFailure(500, "导入失败且需检查未引用的钥匙串凭据；网关已停止。")
             }
             state = oldState
-            throw error
+            throw originalError
         }
         state = nextState
         return (additions.count, duplicates)
@@ -682,6 +548,10 @@ final class GatewayStore: ObservableObject {
     }
 
     func rotateGatewayKey() {
+        guard !persistenceBlocked && !restoreRecoveryBlocked else {
+            lastServerError = "恢复事务尚未确认，已禁止更改网关口令。"
+            return
+        }
         let replacement = Self.makeKey()
         guard SecretStore.shared.write(replacement, for: "gateway-key") else {
             lastServerError = "钥匙串保存失败，旧密钥未更改。"
@@ -728,6 +598,46 @@ final class GatewayStore: ObservableObject {
         let bytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
         return Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
+
+/// Production adapter: only actual not-found is nil/idempotent; all other IO errors propagate.
+private struct GatewayRestoreIO: RestoreTransactionIO {
+    private func url(_ name: String) throws -> URL {
+        guard !name.isEmpty, !name.contains("/"), !name.contains("\\"),
+              name != ".", name != "..", name.utf8.count <= 180 else {
+            throw RestoreTransactionError.blocked
+        }
+        return LocalPaths.support.appendingPathComponent(name)
+    }
+
+    private func isMissing(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == NSCocoaErrorDomain &&
+            (ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError)
+    }
+
+    func readFile(_ name: String) throws -> Data? {
+        do { return try Data(contentsOf: url(name)) }
+        catch { if isMissing(error) { return nil }; throw error }
+    }
+
+    func writeFile(_ data: Data, to name: String) throws {
+        try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
+        try data.write(to: url(name), options: [.atomic, .completeFileProtection])
+    }
+
+    func removeFile(_ name: String) throws {
+        do { try FileManager.default.removeItem(at: url(name)) }
+        catch { if !isMissing(error) { throw error } }
+    }
+
+    func readSecret(_ key: String) throws -> String? { try SecretStore.shared.readRequired(key) }
+    func writeSecret(_ value: String, for key: String) throws {
+        guard SecretStore.shared.write(value, for: key) else { throw RestoreTransactionError.blocked }
+    }
+    func removeSecret(_ key: String) throws {
+        guard SecretStore.shared.delete(key) else { throw RestoreTransactionError.blocked }
     }
 }
 
