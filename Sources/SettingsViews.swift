@@ -56,8 +56,6 @@ struct AccessView: View {
                     Label("API Base URL", systemImage: "link").font(.headline)
                     Text(baseURL).font(.system(.subheadline, design: .monospaced))
                         .textSelection(.enabled).lineLimit(2)
-                    Text(baseURL).font(.system(.subheadline, design: .monospaced))
-                        .textSelection(.enabled).lineLimit(2)
                     if let lanIPv4 {
                         Label("局域网接入", systemImage: "wifi")
                             .font(.headline)

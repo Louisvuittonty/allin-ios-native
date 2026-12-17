@@ -44,6 +44,30 @@ jobs:
           if [ -f "$RUNNER_TEMP/xcode-test.log" ]; then tail -200 "$RUNNER_TEMP/xcode-test.log"; fi
           test -f "$RUNNER_TEMP/xcode-test.exit" && test "$(cat "$RUNNER_TEMP/xcode-test.exit")" = 0
           test -d "$RUNNER_TEMP/AllInIOS.xcresult" && xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/AllInIOS.xcresult" --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print("test_failed=",d.get("failedTests",0),"result=",d.get("result", "")); sys.exit(0 if d.get("failedTests",0)==0 and d.get("result")=="Passed" else 1)'
+      - name: Run native UI navigation smoke
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOSUI -destination 'platform=iOS Simulator,name=iPhone 18 Pro,OS=27.0' -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/AllInIOSUI.xcresult" CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$RUNNER_TEMP/xcode-ui.log"
+          xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/AllInIOSUI.xcresult" --format json | tee "$RUNNER_TEMP/ui-summary.json" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("failedTests",0)==0 and d.get("passedTests",0)>0 and d.get("result")=="Passed" else 1)'
+      - name: Export UI evidence
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/AllInIOSUI.xcresult" ]; then
+            xcrun xcresulttool export attachments --path "$RUNNER_TEMP/AllInIOSUI.xcresult" --output-path "$RUNNER_TEMP/ui-attachments"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AllIn-native-test-evidence
+          path: |
+            ${{ runner.temp }}/xcode-test.log
+            ${{ runner.temp }}/xcode-test.exit
+            ${{ runner.temp }}/xcode-ui.log
+            ${{ runner.temp }}/ui-summary.json
+            ${{ runner.temp }}/ui-attachments
+          if-no-files-found: warn
+          retention-days: 14
       - name: Build iOS device app without packaging
         run: xcodebuild -project AllInIOS.xcodeproj -scheme AllInIOS -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
       - name: Build unsigned device archive

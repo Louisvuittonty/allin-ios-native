@@ -49,6 +49,18 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AllIn.app/AllIn"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  AllInIOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: AllInIOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.louisvuittonty.allin-native.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: AllInIOS
 schemes:
   AllInIOS:
     build:
@@ -58,3 +70,10 @@ schemes:
       targets:
         - AllInIOSTests
       gatherCoverageData: true
+  AllInIOSUI:
+    build:
+      targets:
+        AllInIOS: all
+    test:
+      targets:
+        - AllInIOSUITests
