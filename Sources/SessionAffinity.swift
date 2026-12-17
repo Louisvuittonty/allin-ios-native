@@ -18,16 +18,19 @@ struct SessionAffinityTarget: Equatable {
 /// Process-local, bounded preference. Only HMAC fingerprints of explicit session IDs are retained.
 struct SessionAffinityStore {
     private struct Entry {
-        let target: SessionAffinityTarget
+        var target: SessionAffinityTarget?
         let created: TimeInterval
         var lastAccess: TimeInterval
+        var committed: Bool
     }
 
     private let hmacKey = SymmetricKey(size: .bits256)
     private var entries: [String: Entry] = [:]
+    private var owners: [String: Set<String>] = [:]
     private var configurationFingerprint: Data?
     private let capacity = 1024
     private let ttl: TimeInterval = 30 * 60
+    private let reservationTTL: TimeInterval = 60
 
     var count: Int { entries.count }
 
@@ -50,6 +53,21 @@ struct SessionAffinityStore {
             }
         }
         return nil
+    }
+
+    static func removingSessionIdentifiers(from body: [String: Any]) -> (body: [String: Any], changed: Bool) {
+        var result = body
+        var changed = false
+        for field in ["conversation_id", "session_id", "thread_id"] {
+            if result.removeValue(forKey: field) != nil { changed = true }
+        }
+        if var metadata = result["metadata"] as? [String: Any] {
+            for field in ["session_id", "thread_id"] {
+                if metadata.removeValue(forKey: field) != nil { changed = true }
+            }
+            result["metadata"] = metadata
+        }
+        return (result, changed)
     }
 
     static func validated(_ raw: String?) -> String? {
@@ -81,9 +99,19 @@ struct SessionAffinityStore {
     mutating func observeConfiguration(enabled: Bool, providers: [Provider], groups: [RouteGroup]) -> Data {
         let snapshot = RoutingFingerprint(enabled: enabled, providers: providers.map { RoutingFingerprint.ProviderFingerprint($0) },
                                          groups: groups.map { RoutingFingerprint.Group($0) })
-        let data = (try? JSONEncoder().encode(snapshot)) ?? Data()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(snapshot) else {
+            entries.removeAll(keepingCapacity: true)
+            owners.removeAll(keepingCapacity: true)
+            configurationFingerprint = nil
+            return Data()
+        }
         let fingerprint = Data(SHA256.hash(data: data))
-        if let old = configurationFingerprint, old != fingerprint { entries.removeAll(keepingCapacity: true) }
+        if let old = configurationFingerprint, old != fingerprint {
+            entries.removeAll(keepingCapacity: true)
+            owners.removeAll(keepingCapacity: true)
+        }
         configurationFingerprint = fingerprint
         return fingerprint
     }
@@ -91,32 +119,82 @@ struct SessionAffinityStore {
     mutating func target(for key: String?, now: TimeInterval) -> SessionAffinityTarget? {
         guard let key else { return nil }
         purge(now: now)
-        guard var entry = entries[key] else { return nil }
+        guard var entry = entries[key], entry.committed, let target = entry.target else { return nil }
         entry.lastAccess = now
         entries[key] = entry
-        return entry.target
+        return target
     }
 
-    mutating func bind(_ key: String?, target: SessionAffinityTarget, configuration: Data, now: TimeInterval) {
-        guard let key, configuration == configurationFingerprint else { return }
+    /// Reserve an owner token before the first upstream await, so parallel first-turn
+    /// requests wait for the owner's selected account rather than independently rotating.
+    mutating func reserve(_ key: String?, configuration: Data, now: TimeInterval,
+                          proposedTarget: () -> SessionAffinityTarget? = { nil }) -> (SessionAffinityReservation?, SessionAffinityTarget?) {
+        guard let key, configuration == configurationFingerprint else { return (nil, nil) }
         purge(now: now)
-        entries[key] = Entry(target: target, created: now, lastAccess: now)
+        if var existing = entries[key] {
+            existing.lastAccess = now
+            entries[key] = existing
+            guard let target = existing.target else { return (nil, nil) }
+            if existing.committed { return (nil, target) }
+            let token = UUID().uuidString.lowercased()
+            owners[key, default: []].insert(token)
+            return (SessionAffinityReservation(key: key, token: token), target)
+        }
+        guard let target = proposedTarget() else { return (nil, nil) }
+        let token = UUID().uuidString.lowercased()
+        entries[key] = Entry(target: target, created: now, lastAccess: now, committed: false)
+        owners[key] = [token]
+        trim()
+        return (SessionAffinityReservation(key: key, token: token), target)
+    }
+
+    mutating func bind(_ reservation: SessionAffinityReservation?, target: SessionAffinityTarget, configuration: Data, now: TimeInterval) {
+        guard let reservation, configuration == configurationFingerprint,
+              owners[reservation.key]?.contains(reservation.token) == true,
+              let entry = entries[reservation.key] else { return }
+        entries[reservation.key] = Entry(target: target, created: entry.created, lastAccess: now, committed: true)
+        owners.removeValue(forKey: reservation.key)
+        trim()
+    }
+
+    mutating func release(_ reservation: SessionAffinityReservation?) {
+        guard let reservation, owners[reservation.key]?.contains(reservation.token) == true else { return }
+        owners[reservation.key]?.remove(reservation.token)
+        if owners[reservation.key]?.isEmpty == true {
+            owners.removeValue(forKey: reservation.key)
+            if entries[reservation.key]?.committed != true { entries.removeValue(forKey: reservation.key) }
+        }
+    }
+
+    private mutating func trim() {
         while entries.count > capacity {
             guard let oldest = entries.min(by: { $0.value.lastAccess < $1.value.lastAccess })?.key else { break }
             entries.removeValue(forKey: oldest)
+            owners.removeValue(forKey: oldest)
         }
     }
 
     mutating func remove(_ key: String?) {
         guard let key else { return }
         entries.removeValue(forKey: key)
+        owners.removeValue(forKey: key)
     }
 
-    mutating func clear() { entries.removeAll(keepingCapacity: true) }
+    mutating func clear() { entries.removeAll(keepingCapacity: true); owners.removeAll(keepingCapacity: true) }
 
     private mutating func purge(now: TimeInterval) {
-        entries = entries.filter { now >= $0.value.lastAccess && now - $0.value.lastAccess < ttl && now >= $0.value.created }
+        let expired = entries.filter {
+            let age = now - $0.value.lastAccess
+            let limit = $0.value.committed ? ttl : reservationTTL
+            return now < $0.value.lastAccess || age >= limit || now < $0.value.created
+        }.map(\.key)
+        for key in expired { entries.removeValue(forKey: key); owners.removeValue(forKey: key) }
     }
+}
+
+struct SessionAffinityReservation: Equatable {
+    let key: String
+    let token: String
 }
 
 private struct RoutingFingerprint: Codable {

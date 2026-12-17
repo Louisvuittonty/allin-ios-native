@@ -226,7 +226,7 @@ final class GatewayTests: XCTestCase {
     }
 
     func testLoopbackSessionAffinityReusesOnlyExplicitSessionAccount() async throws {
-        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        let upstream = try LoopbackUpstream(mode: .json, holdResponseOpen: true); try await upstream.start(); defer { upstream.stop() }
         var provider = makeProvider("pool", port: upstream.port)
         provider.accounts = [
             ProviderAccount(id: "a", name: "A", secretRef: "secret-a"),
@@ -238,14 +238,32 @@ final class GatewayTests: XCTestCase {
             secrets: ["secret-a": "upstream-a", "secret-b": "upstream-b"])
         let server = try await gateway(config); defer { server.stop() }
         let port = try XCTUnwrap(server.boundPort)
-        let body: [String: Any] = ["model": "pool/m", "messages": [["role": "user", "content": "fixture"]]]
-        for session in ["conversation-A", "conversation-B", "conversation-A", "conversation-C", "conversation-D"] {
-            let (_, status) = try await call(port, "/v1/chat/completions", body: body, sessionID: session)
-            XCTAssertEqual(status, 200)
-        }
+        let body: [String: Any] = ["model": "pool/m", "metadata": ["thread_id": "body-session", "keep": "provider-data"], "messages": [["role": "user", "content": "fixture"]]]
+        let first = Task { try await call(port, "/v1/chat/completions", body: body, sessionID: "conversation-A") }
+        let concurrent = Task { try await call(port, "/v1/chat/completions", body: body, sessionID: "conversation-A") }
+        for _ in 0..<100 where upstream.requestCount < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(upstream.requestCount, 2, "Both concurrent first-turn calls must reach their selected upstream")
+        upstream.releaseResponse()
+        let firstResult = try await first.value
+        let concurrentResult = try await concurrent.value
+        XCTAssertEqual(firstResult.1, 200)
+        XCTAssertEqual(concurrentResult.1, 200)
+        let (differentBody, differentStatus) = try await call(port, "/v1/chat/completions", body: body, sessionID: "conversation-B")
+        XCTAssertEqual(differentStatus, 200)
+        XCTAssertFalse(differentBody.isEmpty)
+        let (sameBody, sameStatus) = try await call(port, "/v1/chat/completions", body: body, sessionID: "conversation-A")
+        XCTAssertEqual(sameStatus, 200)
+        XCTAssertFalse(sameBody.isEmpty)
         let authorization = upstream.requests.compactMap { $0.headers["authorization"] }
-        XCTAssertEqual(authorization, ["Bearer upstream-a", "Bearer upstream-b", "Bearer upstream-a", "Bearer upstream-a", "Bearer upstream-b"])
-        XCTAssertTrue(upstream.requests.allSatisfy { $0.headers["x-session-id"] == nil }, "Session identifiers must not be forwarded to providers")
+        XCTAssertEqual(authorization.count, 4)
+        XCTAssertEqual(authorization[0], authorization[1], "Concurrent first-turn requests for one session must share one account")
+        XCTAssertEqual(authorization[2], "Bearer upstream-b", "A different session must retain normal weighted account rotation")
+        XCTAssertEqual(authorization[3], authorization[0], "Committed session affinity must reuse its original account")
+        XCTAssertTrue(upstream.requests.allSatisfy { request in
+            guard let object = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else { return false }
+            guard let metadata = object["metadata"] as? [String: Any] else { return true }
+            return metadata["thread_id"] == nil && metadata["keep"] as? String == "provider-data"
+        }, "Session IDs are used only for local routing and never forwarded upstream")
     }
 
     func testLoopbackSessionAffinityDisabledPreservesExistingWeightedRotation() async throws {
@@ -489,12 +507,14 @@ final class LoopbackUpstream {
     private let listener: NWListener
     private let mode: Mode
     private let holdStreamOpen: Bool
+    private let holdResponseOpen: Bool
     private let queue = DispatchQueue(label: "gateway.test.upstream")
     private let lock = NSLock()
     private var captured: [IncomingRequest] = []
     private var sockets: [NWConnection] = []
     private var streams: [NWConnection] = []
     private var released = false
+    private var responseReleased = false
     private var disconnectHandler: (() -> Void)?
     private var disconnectReported = false
     var port: UInt16 { listener.port!.rawValue }
@@ -505,8 +525,8 @@ final class LoopbackUpstream {
         get { lock.lock(); defer { lock.unlock() }; return disconnectHandler }
         set { lock.lock(); disconnectHandler = newValue; lock.unlock() }
     }
-    init(mode: Mode, holdStreamOpen: Bool = false) throws {
-        self.mode = mode; self.holdStreamOpen = holdStreamOpen
+    init(mode: Mode, holdStreamOpen: Bool = false, holdResponseOpen: Bool = false) throws {
+        self.mode = mode; self.holdStreamOpen = holdStreamOpen; self.holdResponseOpen = holdResponseOpen
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -528,6 +548,14 @@ final class LoopbackUpstream {
         listener.cancel()
         lock.lock(); let current = sockets; sockets.removeAll(); lock.unlock()
         current.forEach { $0.cancel() }
+    }
+    func releaseResponse() {
+        lock.lock(); responseReleased = true; let current = Array(sockets); lock.unlock()
+        for connection in current { sendJSONResponse(connection) }
+    }
+    private func sendJSONResponse(_ connection: NWConnection) {
+        let body = Data(#"{"id":"fixture","model":"m","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#.utf8)
+        respondFixed(connection, status: 200, body: body)
     }
     func releaseStream() {
         lock.lock(); released = true; let current = streams; lock.unlock()
@@ -565,8 +593,9 @@ final class LoopbackUpstream {
         switch mode {
         case .closeWithoutHeaders: connection.cancel()
         case .json:
-            let body = Data(#"{"id":"fixture","model":"m","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#.utf8)
-            respondFixed(connection, status: 200, body: body)
+            lock.lock(); let wait = holdResponseOpen && !responseReleased
+            lock.unlock()
+            if !wait { sendJSONResponse(connection) }
         case .reject(let status): respondFixed(connection, status: status, body: Data("{}".utf8))
         case .redirect(let port):
             let response = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:\(port)/v1/chat/completions\r\nSet-Cookie: session=fixture; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

@@ -385,6 +385,20 @@ actor GatewayRouter {
         let affinityKey = config.state.gateway.sessionAffinityEnabled
             ? sessionAffinity.key(headers: request.headers, body: document.object, protocolKind: inbound, model: model) : nil
         var preferredTarget = sessionAffinity.target(for: affinityKey, now: ProcessInfo.processInfo.systemUptime)
+        var reservation: SessionAffinityReservation?
+        if preferredTarget == nil, let affinityKey {
+            let now = ProcessInfo.processInfo.systemUptime
+            let reserved = sessionAffinity.reserve(affinityKey, configuration: affinityConfiguration, now: now) {
+                guard let first = resolve(model, config: config, advanceGroup: true).first,
+                      let firstAccount = account(first.provider, config: config) else { return nil }
+                return SessionAffinityTarget(providerID: first.provider.id, endpoint: first.provider.endpoint,
+                    protocolKind: first.provider.protocolKind, model: first.model,
+                    accountID: firstAccount.id, secretRef: firstAccount.secretRef)
+            }
+            reservation = reserved.0
+            preferredTarget = reserved.1
+        }
+        defer { sessionAffinity.release(reservation) }
         var candidates = resolve(model, config: config, advanceGroup: preferredTarget == nil)
         if let cachedTarget = preferredTarget {
             if let preferredIndex = candidates.firstIndex(where: { cachedTarget.matches($0.provider, model: $0.model) }),
@@ -423,9 +437,16 @@ actor GatewayRouter {
             let urlRequest: URLRequest
             do {
                 outbound = try GatewayProtocol.provider(candidate.provider.protocolKind)
-                var body = redacted; body["model"] = candidate.model
+                var body = redacted
+                body["model"] = candidate.model
+                var strippedSessionFields = false
+                if affinityKey != nil {
+                    let sanitized = SessionAffinityStore.removingSessionIdentifiers(from: body)
+                    body = sanitized.body
+                    strippedSessionFields = sanitized.changed
+                }
                 let converted = try ProtocolBridge.request(body, from: inbound, to: outbound)
-                let data = inbound == outbound && privacy.hitCount == 0 ? try document.replacingModel(candidate.model) :
+                let data = inbound == outbound && privacy.hitCount == 0 && !strippedSessionFields ? try document.replacingModel(candidate.model) :
                     try JSONSerialization.data(withJSONObject: converted, options: [.sortedKeys])
                 guard data.count <= HTTPParser.hardBodyLimit else { throw GatewayFailure(413, "outbound request exceeds limit") }
                 urlRequest = try GatewayOutboundPolicy.request(provider: candidate.provider, secret: secret, protocolKind: outbound,
@@ -441,10 +462,12 @@ actor GatewayRouter {
                 let outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
                                                 privacy: privacy, cors: responseHeaders, writer: writer)
                 if (200..<300).contains(outcome.status), let affinityKey {
-                    sessionAffinity.bind(affinityKey, target: SessionAffinityTarget(providerID: candidate.provider.id,
-                        endpoint: candidate.provider.endpoint, protocolKind: candidate.provider.protocolKind,
-                        model: candidate.model, accountID: account.id, secretRef: account.secretRef),
-                        configuration: affinityConfiguration, now: ProcessInfo.processInfo.systemUptime)
+                    if let reservation {
+                        sessionAffinity.bind(reservation, target: SessionAffinityTarget(providerID: candidate.provider.id,
+                            endpoint: candidate.provider.endpoint, protocolKind: candidate.provider.protocolKind,
+                            model: candidate.model, accountID: account.id, secretRef: account.secretRef),
+                            configuration: affinityConfiguration, now: ProcessInfo.processInfo.systemUptime)
+                    }
                 } else if [401, 403, 429].contains(outcome.status) {
                     // Explicit rejection/rate-limit invalidates this preference; unknown outcomes do not.
                     sessionAffinity.remove(affinityKey)

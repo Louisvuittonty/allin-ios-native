@@ -10,7 +10,7 @@ CI run `49987830689` passed Xcode 27.1 Simulator build, **61 unit tests**, six-p
 
 Still missing or incomplete versus Android: provider-specific OAuth/device sessions, refresh and vendor service adapters; WorkBuddy tasks, check-in and quota; Codex/Copilot native compatibility; full Responses/streaming tool-image-reasoning fidelity; image/audio/video; complete model capability/account-affinity/governance parity. The 61 passing unit tests cover native regressions, not live vendor compatibility. **No IPA has been produced or approved.** See [`PARITY.md`](PARITY.md). No real subscription, paid API, live provider login, or physical device has been verified.
 
-The latest native port also has an optional, default-off session/account affinity setting. It uses only explicit bounded session/conversation/thread IDs, retains HMAC fingerprints in memory for at most 30 minutes/1024 entries, revalidates account availability, and never sends the identifier upstream. The new affinity tests still need Xcode verification.
+The first affinity CI run `50010435866` built but failed a multi-account rotation assertion, so affinity was not accepted. Current uncommitted work introduces explicit concurrent-request leases, success-only binding, failure cleanup, and request-body session-ID stripping with a strengthened loopback test. It awaits a fresh Xcode run.
 
 The UI deliberately does not expose fake sign-in or reward-claim buttons. A generic API Key entry is not equivalent to the Android provider OAuth integrations.
 
