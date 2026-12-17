@@ -24,12 +24,12 @@ struct AccountTransferView: View {
     private var provider: Provider? { store.state.providers.first(where: { $0.id == providerID }) }
     private var externalID: String? { provider.flatMap { APIKeyAccountTransfer.providerID(for: $0.name) } }
     private var exportRestrictionReason: String? {
-        guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil }) else { return nil }
-        return "含账户级模型限制的密钥不能通过 Android 兼容 JSON 导出，以免导入后权限被放宽。请使用加密完整备份。"
+        guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil || $0.requestLimitPerMinute != nil }) else { return nil }
+        return "含账户级模型限制或速率上限的密钥不能通过 Android 兼容 JSON 导出，以免设置被静默丢弃。请使用加密完整备份。"
     }
     private var importRestrictionReason: String? {
-        guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil }) else { return nil }
-        return "当前供应商已有账户级模型限制；普通 API Key 导入无法明确继承权限。请在账户设置中创建密钥并选择模型范围。"
+        guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil || $0.requestLimitPerMinute != nil }) else { return nil }
+        return "当前供应商已有账户级模型或速率限制；普通 API Key 导入无法明确继承这些权限。请在账户设置中创建密钥并配置策略。"
     }
     private var canExport: Bool {
         !busy && externalID != nil && provider?.accounts.isEmpty == false && exportRestrictionReason == nil
@@ -151,7 +151,8 @@ struct AccountTransferView: View {
         busy = true; defer { busy = false }
         do {
             let keys = current.accounts.map(\.allowedModels)
-            try APIKeyAccountTransfer.validatePlainExport(allowlists: keys)
+            let limits = current.accounts.map(\.requestLimitPerMinute)
+            try APIKeyAccountTransfer.validatePlainExport(allowlists: keys, requestLimits: limits)
             var keysToExport: [(String, String, Bool)] = []
             for account in current.accounts {
                 guard let secret = try SecretStore.shared.readRequired("provider-secret-\(account.secretRef)"), !secret.isEmpty else {

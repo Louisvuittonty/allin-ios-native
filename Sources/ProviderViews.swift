@@ -70,7 +70,8 @@ private struct ProviderCard: View {
     private var current: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
 
     private func accountActivity(_ account: ProviderAccount) -> String {
-        let totals = "\(account.requestCount) 次请求 · \(account.failureCount) 次失败"
+        let rate = account.requestLimitPerMinute.map { " · 上限 \($0)/分" } ?? ""
+        let totals = "\(account.requestCount) 次请求 · \(account.failureCount) 次失败\(rate)"
         guard let until = account.coolDownUntil, until > Date() else { return totals }
         return totals + " · 暂缓至 " + until.formatted(date: .omitted, time: .shortened)
     }
@@ -343,6 +344,7 @@ struct ProviderAccountEditor: View {
     @State private var enabled: Bool
     @State private var restrictModels: Bool
     @State private var allowedModels: Set<String>
+    @State private var rpmLimit: String
     @State private var deleteConfirm = false
     @State private var credentialError: String?
 
@@ -352,6 +354,7 @@ struct ProviderAccountEditor: View {
         _enabled = State(initialValue: account?.enabled ?? true)
         _restrictModels = State(initialValue: account?.allowedModels != nil)
         _allowedModels = State(initialValue: Set(account?.allowedModels ?? []))
+        _rpmLimit = State(initialValue: String(account?.requestLimitPerMinute ?? 0))
     }
 
     private var currentProvider: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
@@ -391,6 +394,12 @@ struct ProviderAccountEditor: View {
                     Text("此账户可用于供应商下所有已公开模型；旧版账户默认使用此设置。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+            }
+            Section("账户速率") {
+                TextField("每分钟请求上限（0 表示不限）", text: $rpmLimit)
+                    .keyboardType(.numberPad).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("按每个 API Key 单独统计滚动 60 秒窗口；达到上限时本地返回 429，并尝试其他可用账户。应用重启后窗口重置；范围为 0–10,000。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             if let credentialError {
                 Section { Text(credentialError).font(.footnote).foregroundStyle(.red) }
@@ -438,6 +447,16 @@ struct ProviderAccountEditor: View {
         } else { item = ProviderAccount(name: name) }
         item.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         item.enabled = enabled
+        let limitText = rpmLimit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedLimit = Int(limitText), (0...10_000).contains(parsedLimit) else {
+            credentialError = "账户每分钟请求上限必须是 0–10,000 的整数。"
+            return
+        }
+        item.requestLimitPerMinute = parsedLimit == 0 ? nil : parsedLimit
+        guard item.hasValidRateLimit else {
+            credentialError = "账户每分钟请求上限无效。"
+            return
+        }
         item.allowedModels = restrictModels ? allowedModels.sorted() : nil
         guard item.hasValidModelAllowlist else {
             credentialError = "账户模型范围无效或超过 1,000 个限制。"

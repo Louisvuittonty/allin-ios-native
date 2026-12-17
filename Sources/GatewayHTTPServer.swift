@@ -216,26 +216,89 @@ final class GatewayResponseWriter {
 
 struct ResolvedTarget { let provider: Provider; let model: String }
 
+struct AccountRequestWindow {
+    private(set) var arrivals: [TimeInterval] = []
+
+    mutating func prune(now: TimeInterval) {
+        let cutoff = now - 60
+        arrivals.removeAll { $0 <= cutoff }
+    }
+
+    mutating func hasCapacity(limit: Int, now: TimeInterval) -> Bool {
+        prune(now: now)
+        return limit > 0 && arrivals.count < limit
+    }
+
+    mutating func reserve(limit: Int, now: TimeInterval) -> Bool {
+        guard hasCapacity(limit: limit, now: now) else { return false }
+        arrivals.append(now)
+        return true
+    }
+}
+
+private struct AccountRateWindowKey: Hashable {
+    let providerID: String
+    let accountID: String
+    let credentialRef: String
+}
+
 /// Actor isolation covers admission, account selection, and load counters across suspended I/O.
 actor GatewayRouter {
     private var nextIndex: [String: Int] = [:]
     private var accountLoad: [String: Int] = [:]
     private var providerLoad: [String: Int] = [:]
+    private var accountRequestArrivals: [AccountRateWindowKey: AccountRequestWindow] = [:]
     private var active = 0
     private var arrivals: [TimeInterval] = []
     private var sessionAffinity = SessionAffinityStore()
 
-    func usableAccounts(_ provider: Provider, model: String, config: GatewayRuntimeConfig) -> [ProviderAccount] {
+    private func rateWindowKey(_ provider: Provider, _ account: ProviderAccount) -> AccountRateWindowKey {
+        AccountRateWindowKey(providerID: provider.id, accountID: account.id, credentialRef: account.secretRef)
+    }
+
+    private func accountRateAllowed(_ provider: Provider, account: ProviderAccount, reserve: Bool) -> Bool {
+        guard let limit = account.requestLimitPerMinute else { return true }
+        guard account.hasValidRateLimit else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        let key = rateWindowKey(provider, account)
+        var window = accountRequestArrivals[key] ?? AccountRequestWindow()
+        let allowed = reserve ? window.reserve(limit: limit, now: now) : window.hasCapacity(limit: limit, now: now)
+        if window.arrivals.isEmpty { accountRequestArrivals.removeValue(forKey: key) }
+        else { accountRequestArrivals[key] = window }
+        if accountRequestArrivals.count > 256 {
+            for oldKey in Array(accountRequestArrivals.keys) {
+                var oldWindow = accountRequestArrivals[oldKey] ?? AccountRequestWindow()
+                oldWindow.prune(now: now)
+                if oldWindow.arrivals.isEmpty { accountRequestArrivals.removeValue(forKey: oldKey) }
+                else { accountRequestArrivals[oldKey] = oldWindow }
+            }
+        }
+        return allowed
+    }
+
+    private func accountRateAvailable(_ provider: Provider, account: ProviderAccount) -> Bool {
+        accountRateAllowed(provider, account: account, reserve: false)
+    }
+
+    private func reserveAccountRateSlot(_ provider: Provider, account: ProviderAccount) -> Bool {
+        accountRateAllowed(provider, account: account, reserve: true)
+    }
+
+    func usableAccounts(_ provider: Provider, model: String, config: GatewayRuntimeConfig,
+                        respectAccountLimits: Bool = true) -> [ProviderAccount] {
         provider.accounts.filter { account in
             account.enabled && account.weight > 0 && (account.coolDownUntil ?? .distantPast) <= Date() &&
-            !(config.secrets[account.secretRef] ?? "").isEmpty && account.allows(model: model)
+            !(config.secrets[account.secretRef] ?? "").isEmpty && account.allows(model: model) &&
+            (!respectAccountLimits || accountRateAvailable(provider, account: account))
         }
     }
-    func resolve(_ model: String, config: GatewayRuntimeConfig, advanceGroup: Bool = true) -> [ResolvedTarget] {
+    func resolve(_ model: String, config: GatewayRuntimeConfig, advanceGroup: Bool = true,
+                 respectAccountLimits: Bool = true) -> [ResolvedTarget] {
         let state = config.state
         func target(_ member: RouteMember) -> ResolvedTarget? {
             guard member.enabled, let p = state.providers.first(where: { $0.id == member.providerID }),
-                  p.enabled, p.models.contains(member.model), !usableAccounts(p, model: member.model, config: config).isEmpty else { return nil }
+                  p.enabled, p.models.contains(member.model), !usableAccounts(p, model: member.model, config: config,
+                    respectAccountLimits: respectAccountLimits).isEmpty else { return nil }
             return ResolvedTarget(provider: p, model: member.model)
         }
         if model.hasPrefix("group/") {
@@ -264,11 +327,12 @@ actor GatewayRouter {
         if let slash = model.firstIndex(of: "/") {
             let id = String(model[..<slash]), name = String(model[model.index(after: slash)...])
             guard let p = state.providers.first(where: { $0.id == id && $0.enabled && $0.models.contains(name) }),
-                  !usableAccounts(p, model: name, config: config).isEmpty else { return [] }
+                  !usableAccounts(p, model: name, config: config, respectAccountLimits: respectAccountLimits).isEmpty else { return [] }
             return [ResolvedTarget(provider: p, model: name)]
         }
         guard state.gateway.allowBareModelNames else { return [] }
-        return Array(state.providers.filter { $0.enabled && $0.models.contains(model) && !usableAccounts($0, model: model, config: config).isEmpty }
+        return Array(state.providers.filter { $0.enabled && $0.models.contains(model) &&
+            !usableAccounts($0, model: model, config: config, respectAccountLimits: respectAccountLimits).isEmpty }
             .prefix(64).map { ResolvedTarget(provider: $0, model: model) })
     }
     private func advance(_ key: String, count: Int) -> Int {
@@ -348,10 +412,7 @@ actor GatewayRouter {
         if request.path == "/api/status" {
             let usable = config.state.providers.filter { provider in
                 provider.enabled && provider.models.contains { model in
-                    provider.accounts.contains { account in
-                        account.enabled && account.weight > 0 && account.allows(model: model) &&
-                            !(config.secrets[account.secretRef] ?? "").isEmpty
-                    }
+                    !usableAccounts(provider, model: model, config: config).isEmpty
                 }
             }.count
             let response: [String: Any] = [
@@ -419,6 +480,9 @@ actor GatewayRouter {
         }
         guard !candidates.isEmpty else {
             sessionAffinity.remove(affinityKey)
+            if !resolve(model, config: config, advanceGroup: false, respectAccountLimits: false).isEmpty {
+                throw GatewayFailure(429, "all eligible accounts reached their per-minute request limit")
+            }
             throw GatewayFailure(404, "model not found or no usable account")
         }
         var privacy = PrivacySession(settings: config.state.privacy)
@@ -461,6 +525,10 @@ actor GatewayRouter {
             } catch {
                 localFailure = error as? GatewayFailure ?? GatewayFailure(422, "unsupported route configuration")
                 continue // No upstream task was started; selecting another route is safe.
+            }
+            guard reserveAccountRateSlot(candidate.provider, account: account) else {
+                localFailure = GatewayFailure(429, "account reached its per-minute request limit")
+                continue
             }
             accountLoad[account.id, default: 0] += 1; providerLoad[candidate.provider.id, default: 0] += 1
             defer { release(account: account.id, provider: candidate.provider.id) }

@@ -59,6 +59,7 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     /// `nil` preserves legacy behavior: this key can serve every enabled model.
     /// A present list is an exact allowlist; an empty list grants no inference models.
     var allowedModels: [String]? = nil
+    var requestLimitPerMinute: Int? = nil
     var requestCount: Int = 0
     var failureCount: Int = 0
     var coolDownUntil: Date? = nil
@@ -86,6 +87,10 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     func allows(model: String) -> Bool {
         guard hasValidModelAllowlist else { return false }
         return allowedModels.map { $0.contains(model) } ?? true
+    }
+
+    var hasValidRateLimit: Bool {
+        requestLimitPerMinute.map { (1...10_000).contains($0) } ?? true
     }
 
     var hasValidRuntimeStats: Bool {

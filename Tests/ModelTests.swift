@@ -17,6 +17,7 @@ final class ModelTests: XCTestCase {
         let legacy = Data(#"{"id":"legacy","name":"Legacy","enabled":true,"weight":1,"secretRef":"legacy-ref","requestCount":0,"failureCount":0}"#.utf8)
         let decoded = try JSONDecoder().decode(ProviderAccount.self, from: legacy)
         XCTAssertNil(decoded.allowedModels, "Missing allowlist preserves legacy unrestricted behavior")
+        XCTAssertNil(decoded.requestLimitPerMinute, "Missing per-account RPM preserves legacy unlimited behavior")
         XCTAssertTrue(decoded.allows(model: "any-model"))
 
         var restricted = ProviderAccount(id: "restricted", name: "Restricted")
@@ -30,6 +31,24 @@ final class ModelTests: XCTestCase {
         restricted.allowedModels = ["model-A", "model-A"]
         XCTAssertFalse(restricted.hasValidModelAllowlist, "Duplicate model IDs are rejected on save/restore")
         XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid permissions fail closed at runtime")
+
+        XCTAssertTrue(restricted.hasValidRateLimit)
+        restricted.requestLimitPerMinute = 1
+        XCTAssertTrue(restricted.hasValidRateLimit)
+        restricted.requestLimitPerMinute = 0
+        XCTAssertFalse(restricted.hasValidRateLimit, "Zero is represented by nil/unlimited, not a saved numeric cap")
+        restricted.requestLimitPerMinute = 10_001
+        XCTAssertFalse(restricted.hasValidRateLimit)
+        XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid allowlists remain fail-closed")
+    }
+
+    func testAccountRequestWindowUsesRollingMonotonicSixtySeconds() {
+        var window = AccountRequestWindow()
+        XCTAssertTrue(window.reserve(limit: 1, now: 10))
+        XCTAssertFalse(window.hasCapacity(limit: 1, now: 69.999))
+        XCTAssertTrue(window.hasCapacity(limit: 1, now: 70), "An event exactly 60 seconds old has left the rolling window")
+        XCTAssertTrue(window.reserve(limit: 1, now: 70))
+        XCTAssertEqual(window.arrivals, [70])
     }
 
     func testAccountAttemptStatisticsUseCredentialBoundedCooldowns() throws {
@@ -102,7 +121,10 @@ final class ModelTests: XCTestCase {
     }
 
     func testPlainTransferExportCannotDropAccountModelRestrictions() throws {
-        XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil]))
+        XCTAssertNoThrow(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, nil], requestLimits: [nil, nil]))
+        XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil], requestLimits: [60]))
+        XCTAssertNoThrow(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, nil], requestLimits: [nil]))
+        XCTAssertThrowsError(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil], requestLimits: [60]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validatePlainExport(allowlists: [nil, []])) { error in
             XCTAssertTrue((error as? GatewayFailure)?.message.contains("无法保留该权限") == true)
         }
@@ -178,6 +200,8 @@ final class ModelTests: XCTestCase {
             #"{"provider":"openai","key":"sk-test-123","cookie":"session-cookie"}"#,
             #"{"provider":"openai","key":"sk-test-123","token":"session-token"}"#,
             #"{"provider":"openai","key":"sk-test-123","model_access":["gpt-restricted"]}"#,
+            #"{"provider":"openai","key":"sk-test-123","request_limit_per_minute":60}"#,
+            #"{"provider":"openai","key":"sk-test-123","accountRpm":60}"#,
             #"{"providers":[{"id":"openai","accounts":[{"key":"sk-test-123"}],"allowedModels":{"account":["gpt-restricted"]}}]}"#,
             #"{"provider":"openai","key":"allin-secret-ref:masked123"}"#,
             #"{"provider":"openai","key":"sk-one-123","apiKey":"sk-two-456"}"#,
@@ -257,7 +281,7 @@ final class ModelTests: XCTestCase {
     func testEncryptedBackupRoundTripsWithoutExposingCredentials() throws {
         var state = PersistentState()
         state.gateway.enabled = false
-        let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"])
+        let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17)
         state.providers = [Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
         let first = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
@@ -271,6 +295,7 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.secrets, payload.secrets)
         XCTAssertEqual(opened.state.providers, payload.state.providers)
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.allowedModels, ["m"])
+        XCTAssertEqual(opened.state.providers.first?.accounts.first?.requestLimitPerMinute, 17)
         XCTAssertFalse(opened.state.gateway.enabled)
     }
 
@@ -387,12 +412,21 @@ final class ModelTests: XCTestCase {
         let next = store.observeConfiguration(enabled: true, providers: [changed], groups: [])
         XCTAssertNotEqual(next, fingerprint)
         XCTAssertNil(store.target(for: key, now: 2001), "Changing account model permissions must retire old session targets")
+        var limited = provider; limited.accounts[0].requestLimitPerMinute = 20
+        let limitedConfiguration = store.observeConfiguration(enabled: true, providers: [limited], groups: [])
+        let rateKey = try XCTUnwrap(store.key(headers: ["x-session-id": "rate-change"], body: [:], protocolKind: .chat, model: "p/m"))
+        let rateReservation = try XCTUnwrap(store.reserve(rateKey, configuration: limitedConfiguration, now: 2050, proposedTarget: { target }).0)
+        store.bind(rateReservation, target: target, configuration: limitedConfiguration, now: 2050)
+        var changedLimit = limited; changedLimit.accounts[0].requestLimitPerMinute = 30
+        let changedLimitConfiguration = store.observeConfiguration(enabled: true, providers: [changedLimit], groups: [])
+        XCTAssertNotEqual(changedLimitConfiguration, limitedConfiguration)
+        XCTAssertNil(store.target(for: rateKey, now: 2051), "Changing account RPM must retire old session targets")
         let pendingKey = try XCTUnwrap(store.key(headers: ["x-session-id": "pending"], body: [:], protocolKind: .chat, model: "p/m"))
-        let owner = try XCTUnwrap(store.reserve(pendingKey, configuration: next, now: 2100, proposedTarget: { target }).0)
-        let joined = try XCTUnwrap(store.reserve(pendingKey, configuration: next, now: 2101).0)
+        let owner = try XCTUnwrap(store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2100, proposedTarget: { target }).0)
+        let joined = try XCTUnwrap(store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2101).0)
         XCTAssertEqual(store.target(for: pendingKey, now: 2102), nil, "Pending reservations are not committed mappings")
         store.release(owner)
-        let nextRequest = store.reserve(pendingKey, configuration: next, now: 2103)
+        let nextRequest = store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2103)
         XCTAssertEqual(nextRequest.1, target, "Another in-flight request keeps the selected target reserved")
         let third = try XCTUnwrap(nextRequest.0)
         store.release(joined)

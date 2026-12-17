@@ -197,6 +197,62 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-upstream")
         XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
     }
+    func testLoopbackPerAccountRequestRateLimitMovesTrafficToUncappedKey() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("rpm", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "capped", name: "Capped", secretRef: "secret-capped", requestLimitPerMinute: 1),
+            ProviderAccount(id: "uncapped", name: "Uncapped", secretRef: "secret-uncapped")
+        ]
+        var state = makeConfig([provider]).state
+        state.providers = [provider]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "secret-capped": "key-capped", "secret-uncapped": "key-uncapped"
+        ])
+        let server = try await gateway(config); defer { server.stop() }
+        for _ in 0..<3 {
+            let (_, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+                "model": "rpm/m", "messages": [["role": "user", "content": "fixture"]]
+            ])
+            XCTAssertEqual(status, 200)
+        }
+        XCTAssertEqual(upstream.requests.compactMap { $0.headers["authorization"] }, [
+            "Bearer key-capped", "Bearer key-uncapped", "Bearer key-uncapped"
+        ])
+    }
+
+    func testLoopbackPerAccountRequestRateLimitReturns429WhenAllKeysAreAtCapacity() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("full", port: upstream.port)
+        provider.accounts = [
+            ProviderAccount(id: "one", name: "One", secretRef: "secret-one", requestLimitPerMinute: 1),
+            ProviderAccount(id: "two", name: "Two", secretRef: "secret-two", requestLimitPerMinute: 1)
+        ]
+        var state = makeConfig([provider]).state
+        state.providers = [provider]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "secret-one": "key-one", "secret-two": "key-two"
+        ])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        for _ in 0..<2 {
+            let (_, status) = try await call(port, "/v1/chat/completions", body: [
+                "model": "full/m", "messages": [["role": "user", "content": "fixture"]]
+            ])
+            XCTAssertEqual(status, 200)
+        }
+        let (_, limitedStatus) = try await call(port, "/v1/chat/completions", body: [
+            "model": "full/m", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(limitedStatus, 429)
+        let (catalogBody, catalogStatus) = try await call(port, "/v1/models")
+        XCTAssertEqual(catalogStatus, 200)
+        let catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogBody) as? [String: Any])
+        XCTAssertTrue((catalog["data"] as? [[String: Any]] ?? []).isEmpty,
+                      "Models with no rate-eligible account are not advertised as callable")
+        XCTAssertEqual(upstream.requests.count, 2, "Local RPM guard blocks before dispatch when all keys are full")
+    }
+
     func testLoopbackCooldownSkipsOnlyThrottledAccount() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         var provider = makeProvider("cooldown", port: upstream.port)

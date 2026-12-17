@@ -302,6 +302,7 @@ final class GatewayStore: ObservableObject {
               accounts.allSatisfy({ (0...100).contains($0.weight) }),
               accounts.allSatisfy(\.hasValidModelAllowlist),
               accounts.allSatisfy(\.hasValidRuntimeStats),
+              accounts.allSatisfy(\.hasValidRateLimit),
               accounts.allSatisfy({ !$0.enabled || !(payload.secrets[$0.secretRef] ?? "").isEmpty }),
               payload.secrets.keys.allSatisfy(refs.contains),
               payload.secrets.values.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16_384 && $0.utf8.allSatisfy({ (33...126).contains($0) }) }) else {
@@ -424,7 +425,8 @@ final class GatewayStore: ObservableObject {
         guard existing != nil || state.providers.count < 200 else { throw GatewayFailure(413, "供应商数量达到安全上限") }
         guard incoming.models.count <= 1000, incoming.accounts.count <= 256,
               incoming.accounts.allSatisfy(\.hasValidModelAllowlist),
-              incoming.accounts.allSatisfy(\.hasValidRuntimeStats) else {
+              incoming.accounts.allSatisfy(\.hasValidRuntimeStats),
+              incoming.accounts.allSatisfy(\.hasValidRateLimit) else {
             throw GatewayFailure(422, "供应商模型或账户权限配置无效")
         }
         var next = state
@@ -478,7 +480,9 @@ final class GatewayStore: ObservableObject {
         }
         guard !entries.isEmpty, entries.count <= 1024 else { throw GatewayFailure(422, "导入账户数量无效") }
         var updated = state.providers[index]
-        try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: updated.accounts.map(\.allowedModels))
+        try APIKeyAccountTransfer.validateImportCompatibility(
+            existingAllowlists: updated.accounts.map(\.allowedModels),
+            requestLimits: updated.accounts.map(\.requestLimitPerMinute))
         var existingSecrets = Set<String>()
         for account in updated.accounts {
             if let value = try SecretStore.shared.readRequired("provider-secret-\(account.secretRef)"), !value.isEmpty {
