@@ -256,7 +256,7 @@ struct GatewayIngressPolicy {
         _ = try GatewayAccessPolicy.cors(request.headers, port: port)
         guard config.state.gateway.enabled else { throw GatewayFailure(503, "gateway disabled") }
         let inference = GatewayProtocol.inbound(request.path) != nil
-        guard inference || request.path == "/v1/models" || request.path == "/api/health" else {
+        guard inference || request.path == "/v1/models" || request.path == "/api/health" || request.path == "/api/status" else {
             throw GatewayFailure(404, "route not found")
         }
         if request.method == "OPTIONS" {
