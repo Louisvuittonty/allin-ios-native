@@ -116,8 +116,19 @@ final class ModelTests: XCTestCase {
         settings.maskNationalIDs = false
         settings.maskBankCards = false
         settings.maskLandlines = false
+        var phoneOnly = PrivacySession(settings: settings)
+        let phoneMasked = try phoneOnly.redactText(input)
+        XCTAssertTrue(phoneMasked.contains("11010519491231002X"))
+        XCTAssertTrue(phoneMasked.contains("6222021234567890123"))
+        XCTAssertTrue(phoneMasked.contains("010-12345678"))
+        XCTAssertFalse(phoneMasked.contains("13812345678"), "disabling the extra rules must not disable phone masking")
+        XCTAssertEqual(phoneOnly.hitCount, 1)
+        XCTAssertEqual(phoneOnly.restoreText(phoneMasked), input)
+
+        settings.maskPhones = false
         var disabled = PrivacySession(settings: settings)
-        XCTAssertEqual(try disabled.redactText(input), "身份证 11010519491231002X，银行卡 6222021234567890123，座机 010-12345678，手机 13812345678")
+        XCTAssertEqual(try disabled.redactText(input), input)
+        XCTAssertEqual(disabled.hitCount, 0)
     }
 
     func testPrivacySettingsDecodeLegacySchemaWithNewRulesEnabled() throws {
