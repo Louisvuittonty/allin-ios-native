@@ -50,7 +50,7 @@ struct AccountTransferView: View {
             }
 
             Section("选择性导入") {
-                Text("支持 Android All In 导出的 all-in-accounts v1 JSON，每文件最多 4 MiB / 1,024 条。仅解析 API Key 列表；不会导入 OAuth、Cookie 或刷新凭据。重复密钥会跳过，不覆盖现有账户。")
+                Text("支持 Android All In v1，以及常见旧版 providers/accounts、插件登录和 OpenCode/Magpie API Key JSON；每文件最多 4 MiB / 1,024 条。仅解析可明确识别的 API Key；不会导入 OAuth、Cookie、设备会话或刷新凭据。重复密钥会跳过，不覆盖现有账户。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button { showImportPicker = true } label: {
                     Label(busy ? "正在读取…" : "选择账号 JSON 文件", systemImage: "folder")

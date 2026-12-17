@@ -10,7 +10,9 @@ CI run `49987830689` passed Xcode 27.1 Simulator build, **61 unit tests**, six-p
 
 Still missing or incomplete versus Android: provider-specific OAuth/device sessions, refresh and vendor service adapters; WorkBuddy tasks, check-in and quota; Codex/Copilot native compatibility; full Responses/streaming tool-image-reasoning fidelity; image/audio/video; complete model capability/governance parity; and guaranteed background service. Account affinity is an optional process-local subset, not full Android vendor session state. **No IPA has been produced or approved.** See [`PARITY.md`](PARITY.md). No real subscription, paid API, live provider login, or physical device has been verified.
 
-The first affinity CI run `50010435866` built but failed a multi-account rotation assertion, so affinity was not accepted. Current uncommitted work introduces explicit concurrent-request leases, success-only binding, failure cleanup, and request-body session-ID stripping with a strengthened loopback test. It awaits a fresh Xcode run.
+Verified baseline: CI `50031914996` passed the concurrent session-affinity implementation (65 unit tests, six-page UI smoke, and unsigned device-target build); documentation-only snapshot `50036947095` also passed. This is prior CI evidence, not a result for the current working changes.
+
+The current working diff extends selective migration to Android `all-in-accounts` v1 API-key records (including accounts/keys mixed in the selected provider block), legacy provider/account lists, JSON root arrays, plugin and OpenCode/Magpie API-key maps, common provider aliases, and UTF-8/UTF-16 BOMs. OAuth, refresh/access/session tokens, cookies, device credentials, ambiguous tokens and masked secret references remain rejected. Preview/export labels are redacted against known credential values. New regression tests cover these cases, but this change has **not yet completed Xcode CI**. No IPA is being produced in this step.
 
 The UI deliberately does not expose fake sign-in or reward-claim buttons. A generic API Key entry is not equivalent to the Android provider OAuth integrations.
 

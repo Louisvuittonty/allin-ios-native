@@ -13,6 +13,105 @@ final class ModelTests: XCTestCase {
         XCTAssertThrowsError(try APIKeyAccountTransfer.parse(original, expectedProviderID: "anthropic"))
     }
 
+    func testLegacyAndroidProviderBlocksImportOnlyAPIKeys() throws {
+        let legacy = Data(#"{"providers":[{"id":"openai","accounts":[],"keys":["sk-old-string-123",{"key":"sk-old-object-456","name":"disabled","off":true}]},{"id":"anthropic","accounts":[],"keys":["sk-other-provider-789"]}]}"#.utf8)
+        let parsed = try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "openai")
+        XCTAssertEqual(parsed.map(\.secret), ["sk-old-string-123", "sk-old-object-456"])
+        XCTAssertEqual(parsed.map(\.label), ["API Key 1", "disabled"])
+        XCTAssertEqual(parsed.map(\.enabled), [true, false])
+        let otherProvider = try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "anthropic")
+        XCTAssertEqual(otherProvider.map(\.secret), ["sk-other-provider-789"], "A different selection imports only that provider's block")
+        XCTAssertEqual(otherProvider.map(\.enabled), [true])
+    }
+
+    func testAndroidV1TransferImportsOnlySelectedProvidersExplicitAPIKeys() throws {
+        let androidExport = Data(#"{"format":"all-in-accounts","version":1,"exportedAt":"2026-12-17T00:00:00Z","notice":"credentials","providers":[{"id":"openai","accounts":[{"type":"api","key":"sk-legacy-account-123","name":"legacy account"}],"keys":[{"key":"sk-v1-key-456","label":"legacy key","enabled":false}],"checkinRecords":{"ignored":{"lastSuccess":1}}},{"id":"zcode","accounts":[{"type":"oauth","jwt":"oauth-session"}],"keys":[],"displayName":"ZCode"}]}"#.utf8)
+        let parsed = try APIKeyAccountTransfer.parse(androidExport, expectedProviderID: "openai")
+        XCTAssertEqual(parsed.map(\.secret), ["sk-legacy-account-123", "sk-v1-key-456"])
+        XCTAssertEqual(parsed.map(\.label), ["legacy account", "legacy key"])
+        XCTAssertEqual(parsed.map(\.enabled), [true, false])
+    }
+
+    func testLegacyTransferSupportsAndroidJSONByteOrderMarks() throws {
+        let json = Data(#"{"provider":"openai","key":"sk-bom-test-123","label":"bom-key"}"#.utf8)
+        var utf8 = Data([0xEF, 0xBB, 0xBF])
+        utf8.append(json)
+        let text = try XCTUnwrap(String(data: json, encoding: .utf8))
+        let utf16LEBody = try XCTUnwrap(text.data(using: .utf16LittleEndian))
+        let utf16BEBody = try XCTUnwrap(text.data(using: .utf16BigEndian))
+        var utf16LE = Data([0xFF, 0xFE])
+        utf16LE.append(utf16LEBody)
+        var utf16BE = Data([0xFE, 0xFF])
+        utf16BE.append(utf16BEBody)
+        XCTAssertEqual(try APIKeyAccountTransfer.parse(utf8, expectedProviderID: "openai").map(\.secret), ["sk-bom-test-123"])
+        XCTAssertEqual(try APIKeyAccountTransfer.parse(utf16LE, expectedProviderID: "openai").map(\.secret), ["sk-bom-test-123"])
+        XCTAssertEqual(try APIKeyAccountTransfer.parse(utf16BE, expectedProviderID: "openai").map(\.secret), ["sk-bom-test-123"])
+    }
+
+    func testLegacyAccountListAndOpenCodeProviderAliases() throws {
+        let accountList = Data(#"{"provider":"openrouter","accounts":[{"credentials":{"api_key":"sk-nested-123"},"name":"nested"},{"auth":{"type":"api","token":"sk-token-456"}}]}"#.utf8)
+        let list = try APIKeyAccountTransfer.parse(accountList, expectedProviderID: "openrouter")
+        XCTAssertEqual(list.map(\.secret), ["sk-nested-123", "sk-token-456"])
+        XCTAssertEqual(list.map(\.label), ["nested", "API Key 2"])
+
+        let authMap = Data(#"{"@magpie-community/openai":{"type":"api","key":"sk-opencode-789"}}"#.utf8)
+        let mapped = try APIKeyAccountTransfer.parse(authMap, expectedProviderID: "openai")
+        XCTAssertEqual(mapped.map(\.secret), ["sk-opencode-789"])
+        let keyMap = Data(#"{"openai":{"keys":["sk-opencode-key-012"]}}"#.utf8)
+        let mappedKeys = try APIKeyAccountTransfer.parse(keyMap, expectedProviderID: "openai")
+        XCTAssertEqual(mappedKeys.map(\.secret), ["sk-opencode-key-012"])
+        XCTAssertEqual(APIKeyAccountTransfer.providerID(for: "plugin:@magpie-community/Open AI#stable"), "openai")
+        XCTAssertEqual(APIKeyAccountTransfer.providerID(for: "Tencent Hunyuan"), "tencent")
+        XCTAssertNil(APIKeyAccountTransfer.providerID(for: "qoder-cn"), "OAuth-only providers must not appear as API-key imports")
+    }
+
+    func testLegacyRootArrayImportsSelectedProviderAPIKeys() throws {
+        let legacy = Data(#"[{"provider":"openai","key":"sk-array-123","label":"array-key","enabled":true},{"provider":"anthropic","key":"sk-other-456"}]"#.utf8)
+        let parsed = try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "openai")
+        XCTAssertEqual(parsed.map(\.secret), ["sk-array-123"])
+        let otherProvider = try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "anthropic")
+        XCTAssertEqual(otherProvider.map(\.secret), ["sk-other-456"])
+    }
+
+    func testLegacyImportRejectsOAuthCookiesAndAmbiguousSecrets() {
+        let unsafeFixtures = [
+            #"{"provider":"openai","key":"sk-test-123","type":"oauth","refresh":"refresh-secret"}"#,
+            #"{"provider":"openai","key":"sk-test-123","cookie":"session-cookie"}"#,
+            #"{"provider":"openai","key":"sk-test-123","token":"session-token"}"#,
+            #"{"provider":"openai","key":"allin-secret-ref:masked123"}"#,
+            #"{"provider":"openai","key":"sk-one-123","apiKey":"sk-two-456"}"#,
+            #"{"provider":"openai","type":"api","token":"sk-test-123","enabled":1}"#
+        ]
+        for fixture in unsafeFixtures {
+            XCTAssertThrowsError(try APIKeyAccountTransfer.parse(Data(fixture.utf8), expectedProviderID: "openai"))
+        }
+    }
+
+    func testLegacyImportRedactsAPIKeysFromUntrustedLabels() throws {
+        let secret = "sk-sensitive-label-123"
+        let json = Data(#"{"provider":"openai","key":"sk-sensitive-label-123","label":"sk-sensitive-label-123"}"#.utf8)
+        let entries = try APIKeyAccountTransfer.parse(json, expectedProviderID: "openai")
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertFalse(entries[0].label.contains(secret))
+        XCTAssertTrue(entries[0].label.contains("[已隐藏凭据]"))
+        let explicitToken = Data(#"{"provider":"openai","type":"api","token":"sk-token-label-123","label":"sk-token-label-123"}"#.utf8)
+        let tokenEntry = try APIKeyAccountTransfer.parse(explicitToken, expectedProviderID: "openai")[0]
+        XCTAssertFalse(tokenEntry.label.contains("sk-token-label-123"))
+        let passwordLabel = Data(#"{"provider":"openai","key":"sk-password-test-123","password":"hidden-password-value","label":"hidden-password-value"}"#.utf8)
+        let passwordEntry = try APIKeyAccountTransfer.parse(passwordLabel, expectedProviderID: "openai")[0]
+        XCTAssertFalse(passwordEntry.label.contains("hidden-password-value"))
+
+        let exported = try APIKeyAccountTransfer.export(providerID: "openai", providerName: secret,
+            keys: [(secret, secret, true)])
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: exported) as? [String: Any])
+        let providers = try XCTUnwrap(root["providers"] as? [[String: Any]])
+        let displayName = try XCTUnwrap(providers.first?["displayName"] as? String)
+        XCTAssertFalse(displayName.contains(secret))
+        let exportedKeys = try XCTUnwrap(providers.first?["keys"] as? [[String: Any]])
+        let exportedLabel = try XCTUnwrap(exportedKeys.first?["label"] as? String)
+        XCTAssertFalse(exportedLabel.contains(secret))
+    }
+
     func testTransferRejectsDuplicateJSONFieldsAndOAuthOnlyAccounts() throws {
         let duplicate = Data(#"{"format":"all-in-accounts","format":"all-in-accounts","version":1,"providers":[]}"#.utf8)
         XCTAssertThrowsError(try APIKeyAccountTransfer.parse(duplicate, expectedProviderID: "openai"))
