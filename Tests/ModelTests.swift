@@ -80,6 +80,31 @@ final class ModelTests: XCTestCase {
                        "Pace uses in-flight load before observed usage")
     }
 
+    func testLegacyUsageRecordsDecodeWithoutDiagnosticFactsAndFailureKindsAreBounded() throws {
+        let legacy = Data(#"{"model":"m","provider":"P","statusCode":200}"#.utf8)
+        let decoded = try JSONDecoder.allIn.decode(UsageRecord.self, from: legacy)
+        XCTAssertNil(decoded.executionState)
+        XCTAssertNil(decoded.responsePhase)
+        XCTAssertNil(decoded.failureKind)
+        XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(401), .authorization)
+        XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(403), .authorization)
+        XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(429), .rateLimit)
+        XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(503), .upstreamServerError)
+        XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(418), .upstreamRejected)
+        var malformed = UsageRecord(model: "m", provider: "P", statusCode: 200,
+            executionState: .responseObserved, responsePhase: .headersObserved)
+        XCTAssertFalse(malformed.hasValidDiagnosticFacts, "An incomplete 2xx response cannot be recorded as fully completed")
+        malformed.statusCode = 429
+        XCTAssertTrue(malformed.hasValidDiagnosticFacts)
+        malformed.failureKind = .authorization
+        XCTAssertFalse(malformed.hasValidDiagnosticFacts, "Failure classification must agree with the recorded status")
+        malformed.failureKind = .rateLimit
+        malformed.executionState = .unknownAfterDispatch
+        malformed.responsePhase = .unknown
+        malformed.failureKind = .transportOrProtocol
+        XCTAssertTrue(malformed.hasValidDiagnosticFacts)
+    }
+
     func testAccountRequestWindowUsesRollingMonotonicSixtySeconds() {
         var window = AccountRequestWindow()
         XCTAssertTrue(window.reserve(limit: 1, now: 10))
@@ -151,11 +176,15 @@ final class ModelTests: XCTestCase {
 
     func testUsageLedgerDropsCredentialReferenceButRetainsAccountAttribution() {
         let event = UsageRecord(model: "m", provider: "P", statusCode: 429,
-            attemptNumber: 1, providerID: "provider-id", accountID: "account-id", accountCredentialRef: "credential-ref")
+            attemptNumber: 1, providerID: "provider-id", accountID: "account-id", accountCredentialRef: "credential-ref",
+            executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit)
         let safe = event.ledgerSafe
         XCTAssertEqual(safe.providerID, "provider-id")
         XCTAssertEqual(safe.accountID, "account-id")
-        XCTAssertNil(safe.accountCredentialRef)
+        XCTAssertNil(safe.accountCredentialRef, "Credentials are not persisted in usage diagnostics")
+        XCTAssertEqual(safe.executionState, .responseObserved)
+        XCTAssertEqual(safe.responsePhase, .headersObserved)
+        XCTAssertEqual(safe.failureKind, .rateLimit)
     }
 
     func testPlainTransferExportCannotDropAccountModelRestrictions() throws {
@@ -325,6 +354,8 @@ final class ModelTests: XCTestCase {
         state.gateway.enabled = false
         let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17, maxConcurrentRequests: 2)
         state.providers = [Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])]
+        state.usage = [UsageRecord(model: "m", provider: "Fixture", statusCode: 429,
+            executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit)]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
         let first = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
         let second = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
@@ -339,6 +370,9 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.allowedModels, ["m"])
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.requestLimitPerMinute, 17)
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.maxConcurrentRequests, 2)
+        XCTAssertEqual(opened.state.usage.first?.executionState, .responseObserved)
+        XCTAssertEqual(opened.state.usage.first?.responsePhase, .headersObserved)
+        XCTAssertEqual(opened.state.usage.first?.failureKind, .rateLimit)
         XCTAssertFalse(opened.state.gateway.enabled)
     }
 

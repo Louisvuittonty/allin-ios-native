@@ -286,7 +286,8 @@ final class GatewayStore: ObservableObject {
                   (0...86_400_000).contains(record.durationMs) && (100...599).contains(record.statusCode) &&
                   record.model.utf8.count <= 512 && record.provider.utf8.count <= 512 && record.note.utf8.count <= 4096 &&
                   (record.attemptNumber == nil || (1...512).contains(record.attemptNumber!)) &&
-                  (record.timeToFirstByteMs == nil || (0...86_400_000).contains(record.timeToFirstByteMs!))
+                  (record.timeToFirstByteMs == nil || (0...86_400_000).contains(record.timeToFirstByteMs!)) &&
+                  record.hasValidDiagnosticFacts
               }),
               state.logLines.allSatisfy({ $0.utf8.count <= 4096 }) else {
             throw BackupError.malformed
@@ -594,13 +595,16 @@ final class GatewayStore: ObservableObject {
     func exportCSV() -> URL? { exportCSV(records: state.usage) }
 
     func exportCSV(records: [UsageRecord]) -> URL? {
-        let rows = ["time,provider,model,status,input_tokens,output_tokens,duration_ms,attempt,token_usage_observed,ttft_ms,stream_completed,note"] + records.map {
+        let rows = ["time,provider,model,status,input_tokens,output_tokens,duration_ms,attempt,token_usage_observed,ttft_ms,stream_completed,execution_state,response_phase,failure_kind,note"] + records.map {
             let date = ISO8601DateFormatter().string(from: $0.time)
             let attempt = $0.attemptNumber.map { String($0) } ?? ""
             let observed = $0.tokenUsageObserved.map { $0 ? "true" : "false" } ?? ""
             let ttft = $0.timeToFirstByteMs.map { String($0) } ?? ""
             let stream = $0.streamCompleted.map { $0 ? "true" : "false" } ?? ""
-            return [date, $0.provider, $0.model, "\($0.statusCode)", "\($0.inputTokens)", "\($0.outputTokens)", "\($0.durationMs)", attempt, observed, ttft, stream, $0.note]
+            let execution = $0.executionState?.rawValue ?? ""
+            let phase = $0.responsePhase?.rawValue ?? ""
+            let failure = $0.failureKind?.rawValue ?? ""
+            return [date, $0.provider, $0.model, "\($0.statusCode)", "\($0.inputTokens)", "\($0.outputTokens)", "\($0.durationMs)", attempt, observed, ttft, stream, execution, phase, failure, $0.note]
                 .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: ",")
         }
         let url = LocalPaths.support.appendingPathComponent("allin-usage-\(UUID().uuidString).csv")

@@ -125,7 +125,7 @@ struct GovernanceView: View {
                 dailyUsageCard
 
                 VStack(alignment: .leading, spacing: 10) {
-                    SectionHeading(title: "请求明细", subtitle: "最多显示最新 50 条；不会记录提示词或 API Key")
+                    SectionHeading(title: "请求明细", subtitle: "最多显示最新 50 条；诊断仅含有限事实，不含提示词或错误文本；响应不代表计费或最终送达")
                     if filteredRows.isEmpty {
                         Text("当前筛选条件下没有请求记录。")
                             .font(.subheadline).foregroundStyle(.secondary)
@@ -151,6 +151,16 @@ struct GovernanceView: View {
                                     if let streamCompleted = row.streamCompleted {
                                         Text(streamCompleted ? "流式完成" : "流式中断").font(.caption2)
                                             .foregroundStyle(streamCompleted ? .green : .orange)
+                                    }
+                                    if let executionState = row.executionState {
+                                        Text(executionState.displayName).font(.caption2)
+                                            .foregroundStyle(executionState == .responseObserved ? .secondary : .orange)
+                                    }
+                                    if let responsePhase = row.responsePhase {
+                                        Text(responsePhase.displayName).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    if let failureKind = row.failureKind {
+                                        Text(failureKind.displayName).font(.caption2).foregroundStyle(.orange)
                                     }
                                 }
                                 Spacer(minLength: 4)

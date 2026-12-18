@@ -586,7 +586,9 @@ actor GatewayRouter {
                     await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
                         durationMs: Int(Date().timeIntervalSince(start) * 1000), note: "explicit upstream authorization/rate rejection; next route attempted",
                         attemptNumber: index + 1, providerID: candidate.provider.id, accountID: account.id,
-                        accountCredentialRef: account.secretRef, tokenUsageObserved: false, streamCompleted: false))
+                        accountCredentialRef: account.secretRef, tokenUsageObserved: false, streamCompleted: false,
+                        executionState: .responseObserved, responsePhase: .headersObserved,
+                        failureKind: UsageFailureKind.classifyHTTPStatus(outcome.status)))
                     continue // Only explicit auth/rate rejection; never 5xx or an unknown network outcome.
                 }
                 let tokens = Self.usage(outcome.body)
@@ -601,7 +603,9 @@ actor GatewayRouter {
                     providerID: candidate.provider.id, accountID: account.id, accountCredentialRef: account.secretRef,
                     tokenUsageObserved: Self.tokenUsageObserved(outcome.body),
                     streamCompleted: streaming ? outcome.streamCompleted : nil,
-                    timeToFirstByteMs: outcome.timeToFirstByteMs))
+                    timeToFirstByteMs: outcome.timeToFirstByteMs,
+                    executionState: .responseObserved, responsePhase: outcome.responsePhase,
+                    failureKind: (200..<300).contains(outcome.status) ? nil : UsageFailureKind.classifyHTTPStatus(outcome.status)))
                 if !(200..<300).contains(outcome.status) {
                     let status = (300..<400).contains(outcome.status) ? 502 : outcome.status
                     try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: responseHeaders)
@@ -613,7 +617,8 @@ actor GatewayRouter {
                     note: "upstream outcome unknown or interrupted; not replayed", attemptNumber: index + 1,
                     providerID: candidate.provider.id, accountID: account.id, accountCredentialRef: account.secretRef,
                     tokenUsageObserved: false, streamCompleted: streaming ? false : nil,
-                    timeToFirstByteMs: nil))
+                    timeToFirstByteMs: nil, executionState: .unknownAfterDispatch, responsePhase: .unknown,
+                    failureKind: Task.isCancelled ? .cancelled : .transportOrProtocol))
                 // Crossing this boundary means a request may have executed, even if no headers arrived.
                 // Do not classify DNS, connection resets, timeouts or 5xx as permission to replay.
                 if Task.isCancelled { throw CancellationError() }
@@ -664,6 +669,7 @@ actor GatewayRouter {
         let body: Data
         let timeToFirstByteMs: Int?
         let streamCompleted: Bool?
+        let responsePhase: UsageResponsePhase
     }
     private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
                          privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter) async throws -> Outcome {
@@ -673,7 +679,8 @@ actor GatewayRouter {
         var firstByteMs: Int?
         let headers = try await transport.open(request)
         guard (200..<300).contains(headers.status) else {
-            return Outcome(status: headers.status, body: Data(), timeToFirstByteMs: nil, streamCompleted: nil)
+            return Outcome(status: headers.status, body: Data(), timeToFirstByteMs: nil,
+                           streamCompleted: nil, responsePhase: .headersObserved)
         }
         if streaming {
             guard inbound == outbound, privacy.hitCount == 0, headers.contentType == "text/event-stream" else {
@@ -691,7 +698,7 @@ actor GatewayRouter {
             }
             try await writer.finish()
             return Outcome(status: headers.status, body: Data(), timeToFirstByteMs: firstByteMs,
-                           streamCompleted: true)
+                           streamCompleted: true, responsePhase: .responseCompleted)
         }
         guard headers.contentType == "application/json" || headers.contentType.hasSuffix("+json") else {
             throw GatewayFailure(502, "upstream did not return JSON")
@@ -707,7 +714,8 @@ actor GatewayRouter {
         collected = try ProtocolBridge.response(collected, from: outbound, to: inbound)
         try await writer.head(status: headers.status, type: "application/json; charset=utf-8", headers: cors, length: collected.count)
         try await writer.body(collected)
-        return Outcome(status: headers.status, body: collected, timeToFirstByteMs: firstByteMs, streamCompleted: nil)
+        return Outcome(status: headers.status, body: collected, timeToFirstByteMs: firstByteMs,
+                       streamCompleted: nil, responsePhase: .responseCompleted)
     }
 }
 

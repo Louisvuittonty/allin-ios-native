@@ -189,6 +189,61 @@ struct PrivacySettings: Codable {
     }
 }
 
+enum UsageExecutionState: String, Codable {
+    /// A response was observed from the selected upstream; this does not imply provider billing.
+    case responseObserved
+    /// Dispatch began, but the gateway cannot safely determine the final upstream outcome.
+    case unknownAfterDispatch
+
+    var displayName: String {
+        switch self {
+        case .responseObserved: return "已收到上游响应"
+        case .unknownAfterDispatch: return "已派发，结局未知"
+        }
+    }
+}
+
+enum UsageResponsePhase: String, Codable {
+    case headersObserved
+    case responseCompleted
+    case unknown
+
+    var displayName: String {
+        switch self {
+        case .headersObserved: return "已收到响应头"
+        case .responseCompleted: return "响应已完成"
+        case .unknown: return "阶段未知"
+        }
+    }
+}
+
+enum UsageFailureKind: String, Codable {
+    case authorization
+    case rateLimit
+    case upstreamRejected
+    case upstreamServerError
+    case transportOrProtocol
+    case cancelled
+
+    var displayName: String {
+        switch self {
+        case .authorization: return "认证拒绝"
+        case .rateLimit: return "上游限流"
+        case .upstreamRejected: return "上游拒绝"
+        case .upstreamServerError: return "上游服务器错误"
+        case .transportOrProtocol: return "传输或协议异常"
+        case .cancelled: return "请求已取消"
+        }
+    }
+
+    static func classifyHTTPStatus(_ status: Int) -> UsageFailureKind {
+        if status == 401 || status == 403 { return .authorization }
+        if status == 429 { return .rateLimit }
+        if (500...599).contains(status) { return .upstreamServerError }
+        return .upstreamRejected
+    }
+}
+
 struct UsageRecord: Codable, Identifiable {
     var id: String = UUID().uuidString
     var time: Date = Date()
@@ -206,6 +261,25 @@ struct UsageRecord: Codable, Identifiable {
     var tokenUsageObserved: Bool? = nil
     var streamCompleted: Bool? = nil
     var timeToFirstByteMs: Int? = nil
+    /// Safe, bounded facts only; no payload, provider error text, or identity data.
+    var executionState: UsageExecutionState? = nil
+    var responsePhase: UsageResponsePhase? = nil
+    var failureKind: UsageFailureKind? = nil
+    var hasValidDiagnosticFacts: Bool {
+        switch (executionState, responsePhase, failureKind) {
+        case (nil, nil, nil):
+            return true // legacy usage rows
+        case (.some(.responseObserved), .some(.headersObserved), .some(let failure)):
+            return !(200..<300).contains(statusCode) && failure == UsageFailureKind.classifyHTTPStatus(statusCode)
+        case (.some(.responseObserved), .some(.responseCompleted), nil):
+            return (200..<300).contains(statusCode)
+        case (.some(.unknownAfterDispatch), .some(.unknown), .some(.transportOrProtocol)),
+             (.some(.unknownAfterDispatch), .some(.unknown), .some(.cancelled)):
+            return true
+        default:
+            return false
+        }
+    }
 
     static func saturatedAdd(_ lhs: Int, _ rhs: Int) -> Int {
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)

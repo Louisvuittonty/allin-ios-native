@@ -355,14 +355,33 @@ final class GatewayTests: XCTestCase {
         XCTAssertEqual(rows.map(\.providerID), ["usage", "usage"])
         XCTAssertEqual(rows.map(\.accountID), ["usage-account-one", "usage-account-two"])
         XCTAssertEqual(rows.map(\.accountCredentialRef), ["usage-secret-one", "usage-secret-two"])
-        XCTAssertEqual(rows.map(\.statusCode), [429, 429])
         XCTAssertFalse(String(describing: rows).contains("fixture-upstream"), "Usage attribution never contains API keys")
+        XCTAssertEqual(rows.map(\.statusCode), [429, 429])
+        XCTAssertEqual(rows.map(\.executionState), [.responseObserved, .responseObserved])
+        XCTAssertEqual(rows.map(\.responsePhase), [.headersObserved, .headersObserved])
+        XCTAssertEqual(rows.map(\.failureKind), [.rateLimit, .rateLimit])
+    }
+
+    func testLoopbackSuccessfulResponseDiagnosticIsCompletedButNotBillingClaim() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        let capture = UsageCapture()
+        let server = try await gateway(makeConfig([makeProvider("diagnostic-ok", port: upstream.port)])) {
+            capture.append($0)
+        }
+        defer { server.stop() }
+        let (_, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+            "model": "diagnostic-ok/m", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(status, 200)
+        let record = try XCTUnwrap(capture.snapshot.last)
+        XCTAssertEqual(record.executionState, .responseObserved)
+        XCTAssertEqual(record.responsePhase, .responseCompleted)
+        XCTAssertNil(record.failureKind)
+        XCTAssertNil(record.ledgerSafe.accountCredentialRef, "Persisted diagnostic records must be credential-free")
     }
 
     func testLoopbackPerAccountModelAllowlistControlsCatalogAndEveryRouteShape() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
-        var provider = makeProvider("pool", port: upstream.port)
-        provider.models = ["m", "premium", "blocked"]
         provider.accounts = [
             ProviderAccount(id: "general", name: "General", secretRef: "secret-general", allowedModels: ["m"]),
             ProviderAccount(id: "premium", name: "Premium", secretRef: "secret-premium", allowedModels: ["premium"]),
@@ -552,11 +571,22 @@ final class GatewayTests: XCTestCase {
             var config = makeConfig([makeProvider("a", port: first.port), makeProvider("b", port: second.port)])
             config.state.groups = [RouteGroup(id: "g", name: "Failover", strategy: .failover,
                 members: [RouteMember(providerID: "a", model: "m"), RouteMember(providerID: "b", model: "m")])]
-            let server = try await gateway(config); defer { server.stop() }
+            let capture = UsageCapture()
+            let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
             let response = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions",
                 body: ["model": "group/g", "messages": [["role": "user", "content": "fixture"]]])
             XCTAssertTrue([500, 502].contains(response.1))
             XCTAssertEqual(first.requestCount, 1); XCTAssertEqual(second.requestCount, 0)
+            let diagnostic = try XCTUnwrap(capture.snapshot.first)
+            if response.1 == 500 {
+                XCTAssertEqual(diagnostic.executionState, .responseObserved)
+                XCTAssertEqual(diagnostic.responsePhase, .headersObserved)
+                XCTAssertEqual(diagnostic.failureKind, .upstreamServerError)
+            } else {
+                XCTAssertEqual(diagnostic.executionState, .unknownAfterDispatch)
+                XCTAssertEqual(diagnostic.responsePhase, .unknown)
+                XCTAssertEqual(diagnostic.failureKind, .transportOrProtocol)
+            }
         }
     }
     func testLoopbackNativeSSEArrivesBeforeCompletionAndPreservesExactBytes() async throws {
