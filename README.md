@@ -10,7 +10,7 @@ CI run `49987830689` passed Xcode 27.1 Simulator build, **61 unit tests**, six-p
 
 Still missing or incomplete versus Android: provider-specific OAuth/device sessions, refresh and vendor service adapters; WorkBuddy tasks, check-in and quota; Codex/Copilot native compatibility; full Responses/streaming tool-image-reasoning fidelity; image/audio/video; complete model capability/governance parity; and guaranteed background service. Account affinity is an optional process-local subset, not full Android vendor session state. **No IPA has been produced or approved.** See [`PARITY.md`](PARITY.md). No real subscription, paid API, live provider login, or physical device has been verified.
 
-Latest verified code snapshot `9b205b5f1560a52d9d983bbe683c844c08b4d092` passed CI `50277134774` attempt 2: **113 unit tests, 0 failures**, six-page iOS 27 UI smoke including system-prompt save/reopen/process-relaunch, Simulator build, and unsigned device-target build. This includes the optional global system-prompt middleware, credential-bounded account controls and local `rotate`/`usage`/`pace` ordering, provider-scoped model aliases, and bounded request diagnostics. No IPA/archive or live physical-device/provider verification was performed. Earlier CI attempts exposed a real toggle hit-target problem and separate listener-startup/runner-result-bundle failures; only the final passing run validates this snapshot.
+Latest verified code snapshot `9dd46800ced872750300cc387953ea9508021b07` passed CI `50297023158` attempt 1: **132 unit tests, 0 failures**, six-page/settings iOS 27 UI smoke including both middleware policies' save/reopen/process-relaunch, Simulator build, and unsigned device-target build. This adds bounded protocol-scoped parameter overrides to the global system-prompt middleware, account controls/routing, model aliases and bounded request diagnostics. Parameter changes remain subject to output/context limits, privacy and protocol-conversion restrictions. Archive/IPA steps were skipped; no live physical-device/provider verification was performed.
 
 The UI deliberately does not expose fake sign-in or reward-claim buttons. A generic API Key entry is not equivalent to the Android provider OAuth integrations.
 
@@ -24,7 +24,20 @@ Usage diagnostics record only finite states: observed response versus unknown-af
 
 Settings → Request Middleware → Global System Prompt provides a default-off global policy. Prepend/append merges into Chat's first `system` message (or inserts one), Messages' top-level `system` string/text-block array, or Responses' `instructions` string. It preserves other fields and existing text-block metadata; it does not replace all instructions or guarantee instruction priority. Text is bounded to 16,384 UTF-8 bytes. Unrepresentable instruction shapes fail before dispatch rather than silently losing fields, an intentional stricter subset of Android's fail-open middleware.
 
-Injection runs before context budgeting and privacy redaction, including the existing streaming-redaction rejection. Response headers (`X-AllIn-Middleware: system-prompt`), usage details and CSV record only whether injection applied, never the policy text. Policy changes invalidate session affinity. Text is stored in local app configuration and included in full encrypted backups; ordinary local configuration is **not** a secret vault, so do not enter API keys or credentials. Unsupported parameter overrides, provider-specific prompt policies, think-tag conversion and word-guard middleware remain unimplemented.
+Injection runs before context budgeting and privacy redaction, including the existing streaming-redaction rejection. Response headers (`X-AllIn-Middleware: system-prompt`), usage details and CSV record only whether injection applied, never the policy text. Policy changes invalidate session affinity. Text is stored in local app configuration and included in full encrypted backups; ordinary local configuration is **not** a secret vault, so do not enter API keys or credentials. Arbitrary-path parameter overrides, provider-specific policies, think-tag conversion and word-guard middleware remain unimplemented.
+
+## Bounded parameter overrides
+
+Settings → Request Middleware → Request Parameter Overrides provides a separate default-off global policy. Rules match the **incoming** protocol, not a provider; each sets or deletes one allowlisted field. For example:
+
+```json
+[{"protocol":"chat","path":"temperature","action":"set","value":0.25},
+ {"protocol":"responses","path":"temperature","action":"delete"}]
+```
+
+Rules are limited to 64 entries and 32,768 encoded bytes, with no duplicate protocol/path pairs. Chat supports `temperature`, `top_p`, penalties, `seed`, output limits, `stop` and `reasoning_effort`; Messages supports `temperature`, `top_p`, `top_k`, `max_tokens` and `stop_sequences`; Responses supports `temperature`, `top_p`, `max_output_tokens`, `reasoning.effort` and `text.verbosity`. Values are finite, range-checked numbers or bounded text/enums. Delete rules have no `value`. Unknown paths, whole-object replacement, model/message/tool/stream/session/auth/header changes and conflicting non-object parents are rejected, not silently erased. This is deliberately narrower than Android's arbitrary path rewriting.
+
+Processing order is system prompt → parameter override → output cap/context budget → privacy → protocol conversion/dispatch. Native fast paths use the rewritten, budgeted body. A rule cannot raise the enforced gateway output cap; vendor/model restrictions can still reject otherwise valid tuning, and unsupported cross-protocol semantics remain fail-closed. Nested rules retain siblings; stop sequences use exact UTF-8 comparisons, not Unicode canonical equality. Semantic no-ops preserve original bytes. Headers and usage/CSV contain only fixed application facts, not rule values. Rules persist in ordinary local configuration and encrypted full backups; they are not a credential vault. Changing rules invalidates session affinity.
 
 ## iOS runtime boundary
 
