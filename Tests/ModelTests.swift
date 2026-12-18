@@ -51,7 +51,7 @@ final class ModelTests: XCTestCase {
     }
 
     func testAccountRoutingStrategyDefaultsLegacyProviderToRotationAndOrdersObservedUsageSafely() throws {
-        let legacy = Data(#"{"id":"provider","name":"P","endpoint":"https://example.invalid/v1","models":[],"accounts":[]}"#.utf8)
+        let legacy = Data(#"{"id":"provider","name":"P","endpoint":"https://example.invalid/v1","protocolKind":"OpenAI-compatible","models":[],"enabled":true,"accounts":[],"defaultHeaders":{}}"#.utf8)
         let decoded = try JSONDecoder().decode(Provider.self, from: legacy)
         XCTAssertNil(decoded.accountRouting, "Old providers preserve weighted rotation")
 
