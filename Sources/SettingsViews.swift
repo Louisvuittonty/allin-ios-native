@@ -169,6 +169,11 @@ struct SettingsView: View {
                 } label: {
                     LabeledContent("全局系统提示词", value: store.state.gateway.systemPrompt?.enabled == true ? "已启用" : "关闭")
                 }.accessibilityIdentifier("settings-system-prompt")
+                NavigationLink {
+                    ParameterOverrideEditorView(store: store)
+                } label: {
+                    LabeledContent("请求参数覆写", value: store.state.gateway.parameterOverrides?.enabled == true ? "已启用" : "关闭")
+                }.accessibilityIdentifier("settings-parameter-overrides")
             }
             Section("请求限制") {
                 Stepper(value: byteLimit, in: 1...128) {

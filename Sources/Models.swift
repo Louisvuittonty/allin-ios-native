@@ -15,11 +15,12 @@ struct GatewayConfig: Codable {
     var keepRecentMessages: Int = 12
     var sessionAffinityEnabled: Bool = false
     var systemPrompt: SystemPromptPolicy? = nil
+    var parameterOverrides: ParameterOverridePolicy? = nil
 
     private enum CodingKeys: String, CodingKey {
         case port, enabled, maxRequestBytes, timeoutSeconds, requestsPerMinute, maxConcurrentRequests
         case allowBareModelNames, maxContextTokens, reserveOutputTokens, maxOutputTokens, keepRecentMessages
-        case sessionAffinityEnabled, systemPrompt
+        case sessionAffinityEnabled, systemPrompt, parameterOverrides
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -39,6 +40,10 @@ struct GatewayConfig: Codable {
         systemPrompt = try values.decodeIfPresent(SystemPromptPolicy.self, forKey: .systemPrompt)
         if let systemPrompt, !systemPrompt.isValid {
             throw DecodingError.dataCorruptedError(forKey: .systemPrompt, in: values, debugDescription: "Invalid system prompt middleware configuration")
+        }
+        parameterOverrides = try values.decodeIfPresent(ParameterOverridePolicy.self, forKey: .parameterOverrides)
+        if let parameterOverrides, !parameterOverrides.isValid {
+            throw DecodingError.dataCorruptedError(forKey: .parameterOverrides, in: values, debugDescription: "Invalid parameter override configuration")
         }
         if maxContextTokens > 0 {
             let ceiling = maxContextTokens - 1
@@ -297,6 +302,7 @@ struct UsageRecord: Codable, Identifiable {
     var failureKind: UsageFailureKind? = nil
     /// An application fact only; never the configured prompt text. Nil denotes legacy records.
     var systemPromptApplied: Bool? = nil
+    var parameterOverrideApplied: Bool? = nil
     var hasValidDiagnosticFacts: Bool {
         switch (executionState, responsePhase, failureKind) {
         case (nil, nil, nil):

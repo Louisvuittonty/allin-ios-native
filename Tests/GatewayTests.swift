@@ -31,6 +31,95 @@ private final class ListenerStartupProbe {
 }
 
 final class GatewayTests: XCTestCase {
+    func testLoopbackParameterOverridesRunBeforeCapsAndPrivacyForAllProtocols() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        let cases: [(ProviderProtocol, ParameterProtocol, String, String)] = [
+            (.openAI, .chat, "/v1/chat/completions", "max_tokens"),
+            (.anthropic, .messages, "/v1/messages", "max_tokens"),
+            (.responses, .responses, "/v1/responses", "max_output_tokens")
+        ]
+        for (kind, ruleKind, path, outputKey) in cases {
+            var provider = makeProvider("parameters", port: upstream.port); provider.protocolKind = kind
+            var config = makeConfig([provider])
+            config.state.privacy.enabled = true
+            config.state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: "global-fixture-rule")
+            config.state.gateway.parameterOverrides = ParameterOverridePolicy(enabled: true, rules: [
+                ParameterRule(protocolKind: ruleKind, path: outputKey, action: .set, value: .number(4096)),
+                ParameterRule(protocolKind: ruleKind, path: "temperature", action: .set, value: .number(0.25))
+            ])
+            config.state.gateway.maxOutputTokens = 64
+            config.state.gateway.maxContextTokens = 2048
+            config.state.gateway.reserveOutputTokens = 64
+            let capture = UsageCapture()
+            let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+            let port = try XCTUnwrap(server.boundPort)
+            var body: [String: Any] = ["model": "parameters/m", outputKey: 8]
+            if kind == .responses { body["input"] = "Contact private@example.com" }
+            else { body["messages"] = [["role": "user", "content": "Contact private@example.com"]] }
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)" + path)), timeoutInterval: 5)
+            request.httpMethod = "POST"
+            request.setValue("Bearer fixture-gateway", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+            let (_, response) = try await session.data(for: request)
+            let http = try XCTUnwrap(response as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, 200)
+            XCTAssertEqual(http.value(forHTTPHeaderField: "X-AllIn-Middleware"), "system-prompt, param-override")
+            let sent = try XCTUnwrap(upstream.requests.last)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: sent.body) as? [String: Any])
+            XCTAssertEqual(object["model"] as? String, "m")
+            XCTAssertEqual(object[outputKey] as? Int, 64, "The middleware cannot raise the enforced output cap")
+            XCTAssertEqual(object["temperature"] as? Double, 0.25)
+            let raw = String(decoding: sent.body, as: UTF8.self)
+            XCTAssertTrue(raw.contains("global-fixture-rule"))
+            XCTAssertFalse(raw.contains("private@example.com"))
+            XCTAssertTrue(raw.contains("_PRIVATE"))
+            XCTAssertEqual(capture.snapshot.last?.systemPromptApplied, true)
+            XCTAssertEqual(capture.snapshot.last?.parameterOverrideApplied, true)
+            XCTAssertFalse(String(describing: capture.snapshot).contains("global-fixture-rule"))
+        }
+    }
+
+    func testLoopbackConflictingParameterParentNeverDispatchesOrLeaksRuleValues() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("parameters-invalid", port: upstream.port); provider.protocolKind = .responses
+        var config = makeConfig([provider])
+        config.state.gateway.parameterOverrides = ParameterOverridePolicy(enabled: true, rules: [
+            ParameterRule(protocolKind: .responses, path: "reasoning.effort", action: .set, value: .string("high"))
+        ])
+        let capture = UsageCapture()
+        let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+        let (data, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/responses", body: [
+            "model": "parameters-invalid/m", "reasoning": "private-parent-sentinel", "input": "private-input-sentinel"
+        ])
+        XCTAssertEqual(status, 422)
+        XCTAssertEqual(upstream.requestCount, 0)
+        XCTAssertTrue(capture.snapshot.isEmpty)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(text.contains("private-parent-sentinel"))
+        XCTAssertFalse(text.contains("private-input-sentinel"))
+    }
+
+    func testLoopbackParameterApplicationFlagSurvivesExplicitRejectionAndUnknownOutcome() async throws {
+        for mode: LoopbackUpstream.Mode in [.reject(429), .closeWithoutHeaders] {
+            let upstream = try LoopbackUpstream(mode: mode); try await upstream.start(); defer { upstream.stop() }
+            var config = makeConfig([makeProvider("parameters-error", port: upstream.port)])
+            config.state.gateway.parameterOverrides = ParameterOverridePolicy(enabled: true, rules: [
+                ParameterRule(protocolKind: .chat, path: "temperature", action: .set, value: .number(0.25))
+            ])
+            let capture = UsageCapture()
+            let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+            let (_, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+                "model": "parameters-error/m", "messages": [["role": "user", "content": "fixture"]]
+            ])
+            XCTAssertTrue([429, 502].contains(status))
+            XCTAssertEqual(upstream.requestCount, 1, "An unknown request is never replayed")
+            XCTAssertEqual(capture.snapshot.last?.parameterOverrideApplied, true)
+            XCTAssertEqual(capture.snapshot.last?.ledgerSafe.parameterOverrideApplied, true)
+        }
+    }
+
     func testLoopbackSystemPromptAllNativeProtocolsExposeOnlyApplicationMarker() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         let routes: [(ProviderProtocol, String)] = [(.openAI, "/v1/chat/completions"), (.anthropic, "/v1/messages"), (.responses, "/v1/responses")]

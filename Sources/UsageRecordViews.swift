@@ -17,6 +17,9 @@ struct UsageRecordSummary: View {
             if row.systemPromptApplied == true {
                 Text("中间件 · 系统提示词已应用").font(.caption2).foregroundStyle(.secondary)
             }
+            if row.parameterOverrideApplied == true {
+                Text("中间件 · 生成参数已改写").font(.caption2).foregroundStyle(.secondary)
+            }
         }
     }
 }

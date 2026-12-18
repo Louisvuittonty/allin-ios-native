@@ -100,8 +100,62 @@ final class NavigationSmokeTests: XCTestCase {
         XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "0", "The disabled draft must be real before saving")
         app.buttons["system-prompt-save"].tap()
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        try verifyParameterOverrides(in: app)
         app.buttons["完成"].tap()
         XCTAssertTrue(app.navigationBars["All In"].waitForExistence(timeout: 5))
+    }
+
+    private func verifyParameterOverrides(in app: XCUIApplication) throws {
+        let link = app.descendants(matching: .any)["settings-parameter-overrides"].firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 5)); XCTAssertTrue(link.isHittable)
+        link.tap()
+        XCTAssertTrue(app.navigationBars["参数覆写"].waitForExistence(timeout: 5))
+        let toggle = app.switches["parameter-override-enabled"]
+        XCTAssertEqual(toggle.value as? String, "0", "Parameter overrides must be off by default")
+        XCTAssertTrue(toggle.isHittable)
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "1", "A normal tap must really enable the draft")
+        let json = #"[{"protocol":"chat","path":"temperature","action":"set","value":0.25}]"#
+        let editor = app.textViews["parameter-override-rules"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap(); editor.typeText(json)
+        try assertParameterRules(in: app)
+        let save = app.buttons["parameter-override-save"]
+        XCTAssertTrue(save.isEnabled)
+        capture(app, name: "08-parameters-before-save")
+        save.tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        link.tap()
+        XCTAssertTrue(app.navigationBars["参数覆写"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.switches["parameter-override-enabled"].value as? String, "1")
+        try assertParameterRules(in: app)
+        app.buttons["parameter-override-cancel"].tap()
+        app.buttons["完成"].tap()
+        app.terminate(); app.launch()
+        XCTAssertTrue(app.navigationBars["All In"].waitForExistence(timeout: 20))
+        app.buttons["设置"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        app.descendants(matching: .any)["settings-parameter-overrides"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["参数覆写"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.switches["parameter-override-enabled"].value as? String, "1", "Policy must reload from disk")
+        try assertParameterRules(in: app)
+        capture(app, name: "08a-parameters-after-restart")
+        XCTAssertTrue(app.switches["parameter-override-enabled"].isHittable)
+        app.switches["parameter-override-enabled"].tap()
+        XCTAssertEqual(app.switches["parameter-override-enabled"].value as? String, "0")
+        app.buttons["parameter-override-save"].tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+    }
+
+    private func assertParameterRules(in app: XCUIApplication) throws {
+        let text = try XCTUnwrap(app.textViews["parameter-override-rules"].value as? String)
+        let rules = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]])
+        XCTAssertEqual(rules.count, 1)
+        let rule = try XCTUnwrap(rules.first)
+        XCTAssertEqual(rule["protocol"] as? String, "chat")
+        XCTAssertEqual(rule["path"] as? String, "temperature")
+        XCTAssertEqual(rule["action"] as? String, "set")
+        XCTAssertEqual(rule["value"] as? Double, 0.25)
     }
 
     private func openTab(_ title: String, in app: XCUIApplication) throws {

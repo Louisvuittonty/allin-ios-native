@@ -90,6 +90,7 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(decoded.responsePhase)
         XCTAssertNil(decoded.failureKind)
         XCTAssertNil(decoded.systemPromptApplied)
+        XCTAssertNil(decoded.parameterOverrideApplied)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(401), .authorization)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(403), .authorization)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(429), .rateLimit)
@@ -379,12 +380,16 @@ final class ModelTests: XCTestCase {
         var state = PersistentState()
         state.gateway.enabled = false
         state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: "BACKUP-PROMPT-FIXTURE", mode: .append)
+        state.gateway.parameterOverrides = ParameterOverridePolicy(enabled: true, rules: [
+            ParameterRule(protocolKind: .chat, path: "temperature", action: .set, value: .number(0.25)),
+            ParameterRule(protocolKind: .responses, path: "text.verbosity", action: .set, value: .string("low"))
+        ])
         let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17, maxConcurrentRequests: 2)
         var provider = Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])
         provider.modelAliases = ["fast": "m"]
         state.providers = [provider]
         state.usage = [UsageRecord(model: "m", provider: "Fixture", statusCode: 429,
-            executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit, systemPromptApplied: true)]
+            executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit, systemPromptApplied: true, parameterOverrideApplied: true)]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
         let first = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
         let second = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
@@ -405,7 +410,9 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.state.usage.first?.responsePhase, .headersObserved)
         XCTAssertEqual(opened.state.usage.first?.failureKind, .rateLimit)
         XCTAssertEqual(opened.state.usage.first?.systemPromptApplied, true)
+        XCTAssertEqual(opened.state.usage.first?.parameterOverrideApplied, true)
         XCTAssertEqual(opened.state.gateway.systemPrompt, state.gateway.systemPrompt)
+        XCTAssertEqual(opened.state.gateway.parameterOverrides, state.gateway.parameterOverrides)
         XCTAssertFalse(opened.state.gateway.enabled)
     }
 

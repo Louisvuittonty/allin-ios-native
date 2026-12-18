@@ -474,18 +474,21 @@ actor GatewayRouter {
                            port: UInt16, cors: [String: String], writer: GatewayResponseWriter,
                            record: @escaping (UsageRecord) async -> Void) async throws {
         let middleware = try SystemPromptMiddleware.apply(request.body, protocolKind: inbound, config: config.state.gateway)
-        let budget = try ContextBudget.apply(middleware.body, protocolKind: inbound, config: config.state.gateway)
+        let parameters = try ParameterOverrideMiddleware.apply(middleware.body, protocolKind: inbound, config: config.state.gateway)
+        let budget = try ContextBudget.apply(parameters.body, protocolKind: inbound, config: config.state.gateway)
         let document = try GatewayJSONDocument(budget.body)
         let model = document.object["model"] as! String
         let streaming = try ProtocolBridge.stream(document.object)
         var responseHeaders = cors.merging(budget.responseHeaders) { _, newValue in newValue }
-        responseHeaders.merge(middleware.responseHeaders) { _, newValue in newValue }
-        let exposedHeaders = Array(budget.responseHeaders.keys) + Array(middleware.responseHeaders.keys)
+        let appliedMiddleware = [middleware.applied ? "system-prompt" : nil, parameters.applied ? "param-override" : nil].compactMap { $0 }
+        if !appliedMiddleware.isEmpty { responseHeaders["X-AllIn-Middleware"] = appliedMiddleware.joined(separator: ", ") }
+        let exposedHeaders = Array(budget.responseHeaders.keys) + (appliedMiddleware.isEmpty ? [] : ["X-AllIn-Middleware"])
         if cors["Access-Control-Allow-Origin"] != nil, !exposedHeaders.isEmpty {
             responseHeaders["Access-Control-Expose-Headers"] = exposedHeaders.sorted().joined(separator: ", ")
         }
         let affinityConfiguration = sessionAffinity.observeConfiguration(enabled: config.state.gateway.sessionAffinityEnabled,
-            providers: config.state.providers, groups: config.state.groups, systemPrompt: config.state.gateway.systemPrompt)
+            providers: config.state.providers, groups: config.state.groups, systemPrompt: config.state.gateway.systemPrompt,
+            parameterOverrides: config.state.gateway.parameterOverrides)
         let affinityKey = config.state.gateway.sessionAffinityEnabled
             ? sessionAffinity.key(headers: request.headers, body: document.object, protocolKind: inbound, model: model) : nil
         var preferredTarget = sessionAffinity.target(for: affinityKey, now: ProcessInfo.processInfo.systemUptime)
@@ -603,7 +606,7 @@ actor GatewayRouter {
                         attemptNumber: index + 1, providerID: candidate.provider.id, accountID: account.id,
                         accountCredentialRef: account.secretRef, tokenUsageObserved: false, streamCompleted: false,
                         executionState: .responseObserved, responsePhase: .headersObserved,
-                        failureKind: UsageFailureKind.classifyHTTPStatus(outcome.status), systemPromptApplied: middleware.applied))
+                        failureKind: UsageFailureKind.classifyHTTPStatus(outcome.status), systemPromptApplied: middleware.applied, parameterOverrideApplied: parameters.applied))
                     continue // Only explicit auth/rate rejection; never 5xx or an unknown network outcome.
                 }
                 let tokens = Self.usage(outcome.body)
@@ -621,7 +624,7 @@ actor GatewayRouter {
                     timeToFirstByteMs: outcome.timeToFirstByteMs,
                     executionState: .responseObserved, responsePhase: outcome.responsePhase,
                     failureKind: (200..<300).contains(outcome.status) ? nil : UsageFailureKind.classifyHTTPStatus(outcome.status),
-                    systemPromptApplied: middleware.applied))
+                    systemPromptApplied: middleware.applied, parameterOverrideApplied: parameters.applied))
                 if !(200..<300).contains(outcome.status) {
                     let status = (300..<400).contains(outcome.status) ? 502 : outcome.status
                     try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: responseHeaders)
@@ -635,7 +638,7 @@ actor GatewayRouter {
                     tokenUsageObserved: false, streamCompleted: streaming ? false : nil,
                     timeToFirstByteMs: nil, executionState: .unknownAfterDispatch, responsePhase: .unknown,
                     failureKind: Task.isCancelled ? .cancelled : .transportOrProtocol,
-                    systemPromptApplied: middleware.applied))
+                    systemPromptApplied: middleware.applied, parameterOverrideApplied: parameters.applied))
                 // Crossing this boundary means a request may have executed, even if no headers arrived.
                 // Do not classify DNS, connection resets, timeouts or 5xx as permission to replay.
                 if Task.isCancelled { throw CancellationError() }
