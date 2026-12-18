@@ -34,7 +34,7 @@ struct UsageRecordDiagnosticLabels: View {
             }
             if let executionState = row.executionState {
                 Text(executionState.displayName).font(.caption2)
-                    .foregroundStyle(executionState == .responseObserved ? .secondary : .orange)
+                    .foregroundStyle(executionState == .responseObserved ? Color.secondary : Color.orange)
             }
             if let responsePhase = row.responsePhase {
                 Text(responsePhase.displayName).font(.caption2).foregroundStyle(.secondary)
