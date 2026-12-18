@@ -62,6 +62,11 @@ final class NavigationSmokeTests: XCTestCase {
         XCTAssertTrue(promptToggle.exists)
         XCTAssertEqual(promptToggle.value as? String, "0", "A fresh install must not inject instructions")
         // Enable while the keyboard is absent, and prove the interaction before saving.
+        XCTAssertTrue(promptToggle.isHittable)
+        let toggleEvidence = XCTAttachment(string: promptToggle.debugDescription)
+        toggleEvidence.name = "system-prompt-native-switch-before-tap"
+        toggleEvidence.lifetime = .keepAlways
+        add(toggleEvidence)
         promptToggle.tap()
         let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: promptToggle)
         XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed,
@@ -79,12 +84,24 @@ final class NavigationSmokeTests: XCTestCase {
         XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "1")
         XCTAssertEqual(app.textViews["system-prompt-text"].value as? String, "ui-fixture-policy")
         capture(app, name: "07b-system-prompt-reopened")
+        app.buttons["system-prompt-cancel"].tap()
+        app.buttons["完成"].tap()
+        app.terminate(); app.launch()
+        XCTAssertTrue(app.navigationBars["All In"].waitForExistence(timeout: 20))
+        app.buttons["设置"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        app.descendants(matching: .any)["settings-system-prompt"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["系统提示词"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "1", "Enabled policy must reload from disk after process restart")
+        XCTAssertEqual(app.textViews["system-prompt-text"].value as? String, "ui-fixture-policy")
+        capture(app, name: "07c-system-prompt-after-restart")
+        XCTAssertTrue(app.switches["system-prompt-enabled"].isHittable)
         app.switches["system-prompt-enabled"].tap()
         XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "0", "The disabled draft must be real before saving")
         app.buttons["system-prompt-save"].tap()
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
-        XCTAssertTrue(app.navigationBars["隐私"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["All In"].waitForExistence(timeout: 5))
     }
 
     private func openTab(_ title: String, in app: XCUIApplication) throws {

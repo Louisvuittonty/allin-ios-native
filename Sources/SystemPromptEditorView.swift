@@ -14,8 +14,14 @@ struct SystemPromptEditorView: View {
     var body: some View {
         Form {
             Section("全局请求中间件") {
-                Toggle("启用系统提示词", isOn: $policy.enabled)
-                    .accessibilityIdentifier("system-prompt-enabled")
+                HStack {
+                    Text("启用系统提示词")
+                    Spacer()
+                    Toggle("启用系统提示词", isOn: $policy.enabled)
+                        .labelsHidden().toggleStyle(.switch).fixedSize()
+                        .accessibilityLabel("启用系统提示词")
+                        .accessibilityIdentifier("system-prompt-enabled")
+                }
                 Picker("合并顺序", selection: $policy.mode) {
                     ForEach(SystemPromptMode.allCases) { mode in Text(mode.displayName).tag(mode) }
                 }
