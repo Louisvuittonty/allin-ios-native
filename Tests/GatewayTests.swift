@@ -426,6 +426,8 @@ final class GatewayTests: XCTestCase {
 
     func testLoopbackPerAccountModelAllowlistControlsCatalogAndEveryRouteShape() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var provider = makeProvider("pool", port: upstream.port)
+        provider.models = ["m", "premium", "blocked"]
         provider.accounts = [
             ProviderAccount(id: "general", name: "General", secretRef: "secret-general", allowedModels: ["m"]),
             ProviderAccount(id: "premium", name: "Premium", secretRef: "secret-premium", allowedModels: ["premium"]),
