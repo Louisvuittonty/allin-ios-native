@@ -51,7 +51,7 @@ struct UsageRecordStatus: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
             Text(String(row.statusCode)).font(.system(.caption, design: .monospaced).weight(.bold))
-                .foregroundStyle((200..<400).contains(row.statusCode) ? .green : .orange)
+                .foregroundStyle((200..<400).contains(row.statusCode) ? Color.green : Color.orange)
             Text("\(row.durationMs) ms").font(.caption2).foregroundStyle(.secondary)
         }
     }
