@@ -140,7 +140,7 @@ final class ModelTests: XCTestCase {
         }
         XCTAssertNoThrow(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, nil]))
         XCTAssertThrowsError(try APIKeyAccountTransfer.validateImportCompatibility(existingAllowlists: [nil, ["m"]])) { error in
-            XCTAssertTrue((error as? GatewayFailure)?.message.contains("模型限制") == true)
+            XCTAssertTrue((error as? GatewayFailure)?.message.contains("账户级模型") == true)
         }
     }
 
