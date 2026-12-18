@@ -402,9 +402,8 @@ enum APIKeyAccountTransfer {
     private static func makeTransferredKey(secret: String, label: String, enabled: Bool,
                                            additionalCredentials: [String] = []) throws -> TransferredAPIKey {
         guard !secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              secret.utf8.count <= 16_384,
-              secret.utf8.allSatisfy({ (33...126).contains($0) }) else {
-            throw GatewayFailure(422, "文件包含空白、过长或带非法字符的 API Key")
+              ProviderCredentialPolicy.validAPIKey(secret) else {
+            throw GatewayFailure(422, "文件包含空白、过长、结构化授权或带非法字符的 API Key")
         }
         guard label.utf8.count <= 256,
               !label.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -439,7 +438,7 @@ enum APIKeyAccountTransfer {
             throw GatewayFailure(422, "所选供应商不支持此格式，或 API Key 数量无效")
         }
         let rows: [[String: Any]] = try keys.map { label, secret, enabled in
-            guard !secret.isEmpty, secret.utf8.count <= 16_384,
+            guard ProviderCredentialPolicy.validAPIKey(secret),
                   !label.isEmpty, label.utf8.count <= 256,
                   !label.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
                   secret.utf8.allSatisfy({ (33...126).contains($0) }) else { throw GatewayFailure(422, "账户名称或密钥无效") }

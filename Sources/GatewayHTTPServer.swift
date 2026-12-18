@@ -15,14 +15,17 @@ final class GatewayHTTPServer {
     private let configuration: () async -> GatewayRuntimeConfig?
     private let usage: (UsageRecord) async -> Void
     private let status: (Bool, String?) -> Void
-    private let router = GatewayRouter()
+    private let router: GatewayRouter
     private var clients: [UUID: GatewayConnection] = [:] // listener queue only
     var boundPort: UInt16? { listener.port?.rawValue }
 
     init(port: UInt16, configuration: @escaping () async -> GatewayRuntimeConfig?,
-         usage: @escaping (UsageRecord) async -> Void, status: @escaping (Bool, String?) -> Void) throws {
+         usage: @escaping (UsageRecord) async -> Void, status: @escaping (Bool, String?) -> Void,
+         copilotTokens: CopilotTokenBroker = .shared,
+         copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil) throws {
         listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
         self.configuration = configuration; self.usage = usage; self.status = status
+        self.router = GatewayRouter(copilotTokens: copilotTokens, copilotDispatcher: copilotDispatcher)
         queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -133,7 +136,8 @@ final class GatewayConnection {
                     if !extra.isEmpty { self.queue.async { self.cancel() } }
                 } catch { self.queue.async { self.cancel() } }
             }
-            try await router.handle(request, config: config, port: port, writer: writer, record: usage)
+            try await router.handle(request, config: config, port: port, writer: writer, record: usage,
+                                    currentConfiguration: configuration)
         } catch {
             if !writer.started && !Task.isCancelled {
                 let failure = error as? GatewayFailure ?? GatewayFailure(502, "upstream outcome unknown; request was not replayed")
@@ -257,6 +261,13 @@ actor GatewayRouter {
     private var active = 0
     private var arrivals: [TimeInterval] = []
     private var sessionAffinity = SessionAffinityStore()
+    private let copilotTokens: CopilotTokenBroker
+    private let copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)?
+
+    init(copilotTokens: CopilotTokenBroker = .shared,
+         copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil) {
+        self.copilotTokens = copilotTokens; self.copilotDispatcher = copilotDispatcher
+    }
 
     private func rateWindowKey(_ provider: Provider, _ account: ProviderAccount) -> AccountRateWindowKey {
         AccountRateWindowKey(providerID: provider.id, accountID: account.id, credentialRef: account.secretRef)
@@ -302,9 +313,10 @@ actor GatewayRouter {
 
     func usableAccounts(_ provider: Provider, model: String, config: GatewayRuntimeConfig,
                         respectAccountLimits: Bool = true) -> [ProviderAccount] {
-        provider.accounts.filter { account in
+        guard provider.hasValidServiceConfiguration else { return [] }
+        return provider.accounts.filter { account in
             account.enabled && account.weight > 0 && (account.coolDownUntil ?? .distantPast) <= Date() &&
-            !(config.secrets[account.secretRef] ?? "").isEmpty && account.allows(model: model) &&
+            ProviderCredentialPolicy.valid(provider: provider, account: account, secret: config.secrets[account.secretRef]) && account.allows(model: model) &&
             (!respectAccountLimits || accountRateAvailable(provider, account: account))
         }
     }
@@ -419,7 +431,8 @@ actor GatewayRouter {
     }
 
     func handle(_ request: IncomingRequest, config: GatewayRuntimeConfig, port: UInt16,
-                writer: GatewayResponseWriter, record: @escaping (UsageRecord) async -> Void) async throws {
+                writer: GatewayResponseWriter, record: @escaping (UsageRecord) async -> Void,
+                currentConfiguration: (() async -> GatewayRuntimeConfig?)? = nil) async throws {
         let cors = try GatewayAccessPolicy.cors(request.headers, port: port)
         guard config.state.gateway.enabled else { throw GatewayFailure(503, "gateway disabled") }
         let protocolKind = GatewayProtocol.inbound(request.path)
@@ -467,12 +480,14 @@ actor GatewayRouter {
             throw GatewayFailure(400, "application/json required")
         }
         active += 1; defer { active -= 1 }
-        try await inference(request, inbound: inbound, config: config, port: port, cors: cors, writer: writer, record: record)
+        try await inference(request, inbound: inbound, config: config, port: port, cors: cors, writer: writer,
+                            record: record, currentConfiguration: currentConfiguration)
     }
 
     private func inference(_ request: IncomingRequest, inbound: GatewayProtocol, config: GatewayRuntimeConfig,
                            port: UInt16, cors: [String: String], writer: GatewayResponseWriter,
-                           record: @escaping (UsageRecord) async -> Void) async throws {
+                           record: @escaping (UsageRecord) async -> Void,
+                           currentConfiguration: (() async -> GatewayRuntimeConfig?)?) async throws {
         let middleware = try SystemPromptMiddleware.apply(request.body, protocolKind: inbound, config: config.state.gateway)
         let parameters = try ParameterOverrideMiddleware.apply(middleware.body, protocolKind: inbound, config: config.state.gateway)
         let budget = try ContextBudget.apply(parameters.body, protocolKind: inbound, config: config.state.gateway)
@@ -539,8 +554,12 @@ actor GatewayRouter {
         let start = Date()
         var localFailure = GatewayFailure(503, "no usable route")
         var rejectedAccountIDsByProvider: [String: Set<String>] = [:]
+        var authorizationHasYielded = false
         for (index, candidate) in candidates.enumerated() {
             try Task.checkCancellation()
+            if authorizationHasYielded {
+                try await GatewayAuthorizationFence.validate(expected: config, currentConfiguration: currentConfiguration)
+            }
             let preferredAccount = preferredTarget.flatMap { $0.matches(candidate.provider, model: candidate.model) ? $0 : nil }
             let excluded = rejectedAccountIDsByProvider[candidate.provider.id] ?? []
             guard let account = account(candidate.provider, model: candidate.model, config: config,
@@ -569,12 +588,34 @@ actor GatewayRouter {
                 let data = inbound == outbound && privacy.hitCount == 0 && !strippedSessionFields ? try document.replacingModel(candidate.model) :
                     try JSONSerialization.data(withJSONObject: converted, options: [.sortedKeys])
                 guard data.count <= HTTPParser.hardBodyLimit else { throw GatewayFailure(413, "outbound request exceeds limit") }
-                urlRequest = try GatewayOutboundPolicy.request(provider: candidate.provider, secret: secret, protocolKind: outbound,
+                var inferenceSecret = secret
+                if candidate.provider.serviceKind == .githubCopilot {
+                    guard inbound == .chat, outbound == .chat else { throw GatewayFailure(422, "Copilot currently requires native Chat ingress") }
+                    try CopilotRequestPolicy.validate(data)
+                    authorizationHasYielded = true
+                    let authorization: Result<CopilotAccess, Error>
+                    do { authorization = .success(try await copilotTokens.access(for: secret)) }
+                    catch { authorization = .failure(error) }
+                    try Task.checkCancellation()
+                    // Revalidate on failure too: stale privacy/group policies must never fall through to an old route.
+                    try await GatewayAuthorizationFence.validate(expected: config, currentConfiguration: currentConfiguration)
+                    inferenceSecret = try authorization.get().token
+                }
+                urlRequest = try GatewayOutboundPolicy.request(provider: candidate.provider, secret: inferenceSecret, protocolKind: outbound,
                     body: data, streaming: streaming, incomingHeaders: request.headers, ownPort: port,
                     timeout: config.state.gateway.timeoutSeconds)
             } catch {
-                localFailure = error as? GatewayFailure ?? GatewayFailure(422, "unsupported route configuration")
-                continue // No upstream task was started; selecting another route is safe.
+                if error is CancellationError { throw CancellationError() }
+                if let failure = error as? GatewayFailure, failure.status == 409 { throw failure }
+                if error is CopilotAuthError {
+                    localFailure = GatewayFailure(503, "Copilot authorization unavailable; no model request dispatched")
+                } else { localFailure = error as? GatewayFailure ?? GatewayFailure(422, "unsupported route configuration") }
+                continue // No upstream inference task was started; selecting another route is safe.
+            }
+            try Task.checkCancellation()
+            guard accountConcurrencyAvailable(candidate.provider, account) else {
+                localFailure = GatewayFailure(429, "account reached its concurrent request limit")
+                continue
             }
             guard reserveAccountRateSlot(candidate.provider, account: account) else {
                 localFailure = GatewayFailure(429, "account reached its per-minute request limit")
@@ -585,8 +626,17 @@ actor GatewayRouter {
             providerLoad[candidate.provider.id, default: 0] += 1
             defer { release(account: activeAccountLoadKey, provider: candidate.provider.id) }
             do {
-                let outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
+                let outcome: Outcome
+                if candidate.provider.serviceKind == .githubCopilot, !streaming, let copilotDispatcher {
+                    outcome = try await forwardCopilot(urlRequest, dispatcher: copilotDispatcher,
+                        inbound: inbound, outbound: outbound, privacy: privacy, cors: responseHeaders, writer: writer)
+                } else {
+                    outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
                                                 privacy: privacy, cors: responseHeaders, writer: writer)
+                }
+                if candidate.provider.serviceKind == .githubCopilot, outcome.status == 401 {
+                    await copilotTokens.invalidate(secret)
+                }
                 if (200..<300).contains(outcome.status), let affinityKey {
                     if let reservation {
                         sessionAffinity.bind(reservation, target: SessionAffinityTarget(providerID: candidate.provider.id,
@@ -691,6 +741,34 @@ actor GatewayRouter {
         let streamCompleted: Bool?
         let responsePhase: UsageResponsePhase
     }
+    private func forwardCopilot(_ request: URLRequest,
+                                dispatcher: @Sendable (URLRequest) async throws -> CopilotDispatchReply,
+                                inbound: GatewayProtocol, outbound: GatewayProtocol,
+                                privacy: PrivacySession, cors: [String: String],
+                                writer: GatewayResponseWriter) async throws -> Outcome {
+        let reply = try await dispatcher(request)
+        guard (200...599).contains(reply.status), !(300..<400).contains(reply.status) else {
+            throw GatewayFailure(502, "Copilot returned an invalid response status")
+        }
+        guard (200..<300).contains(reply.status) else {
+            return Outcome(status: reply.status, body: Data(), timeToFirstByteMs: nil,
+                           streamCompleted: nil, responsePhase: .headersObserved)
+        }
+        let type = reply.contentType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard type == "application/json" || (type.hasPrefix("application/") && type.hasSuffix("+json")),
+              reply.body.count <= HTTPParser.hardBodyLimit,
+              (try? JSONSerialization.jsonObject(with: reply.body)) != nil else {
+            throw GatewayFailure(502, "Copilot returned an unsupported JSON response")
+        }
+        var body = reply.body
+        if privacy.hitCount > 0 { body = try privacy.restoreJSON(body) }
+        body = try ProtocolBridge.response(body, from: outbound, to: inbound)
+        try await writer.head(status: reply.status, type: "application/json; charset=utf-8", headers: cors, length: body.count)
+        try await writer.body(body)
+        return Outcome(status: reply.status, body: body, timeToFirstByteMs: nil,
+                       streamCompleted: nil, responsePhase: .responseCompleted)
+    }
+
     private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
                          privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter) async throws -> Outcome {
         let transport = GatewayTransport()
@@ -758,6 +836,13 @@ struct GatewayOutboundPolicy {
     static func request(provider: Provider, secret: String, protocolKind: GatewayProtocol, body: Data,
                         streaming: Bool, incomingHeaders: [String: String], ownPort: UInt16,
                         timeout: Int) throws -> URLRequest {
+        guard provider.hasValidServiceConfiguration, ProviderCredentialPolicy.validAPIKey(secret) else {
+            throw GatewayFailure(422, "invalid dedicated service credential or endpoint configuration")
+        }
+        if provider.serviceKind == .githubCopilot {
+            guard protocolKind == .chat else { throw GatewayFailure(422, "Copilot currently supports native Chat only") }
+            try CopilotRequestPolicy.validate(body)
+        }
         guard let components = URLComponents(string: provider.endpoint),
               let scheme = components.scheme?.lowercased(), let host = components.host?.lowercased(),
               components.user == nil, components.password == nil, components.query == nil,
@@ -796,6 +881,7 @@ struct GatewayOutboundPolicy {
         } else { request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization") }
         try validateDefaultHeaders(provider.defaultHeaders)
         for (name, value) in provider.defaultHeaders { request.setValue(value, forHTTPHeaderField: name) }
+        if provider.serviceKind == .githubCopilot { try CopilotRequestPolicy.decorate(&request, data: body) }
         return request
     }
 }

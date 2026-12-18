@@ -22,7 +22,7 @@ struct AccountTransferView: View {
     }
 
     private var provider: Provider? { store.state.providers.first(where: { $0.id == providerID }) }
-    private var externalID: String? { provider.flatMap { APIKeyAccountTransfer.providerID(for: $0.name) } }
+    private var externalID: String? { provider.flatMap { $0.serviceKind == nil ? APIKeyAccountTransfer.providerID(for: $0.name) : nil } }
     private var exportRestrictionReason: String? {
         guard let provider, provider.accounts.contains(where: { $0.allowedModels != nil || $0.requestLimitPerMinute != nil || $0.maxConcurrentRequests != nil }) else { return nil }
         return "含账户级模型、速率或并发限制的密钥不能通过 Android 兼容 JSON 导出，以免设置被静默丢弃。请使用加密完整备份。"
@@ -160,6 +160,10 @@ struct AccountTransferView: View {
                 guard let secret = try SecretStore.shared.readRequired("provider-secret-\(account.secretRef)"), !secret.isEmpty else {
                     if account.enabled { throw GatewayFailure(409, "启用账户 \(account.name) 的钥匙串凭据缺失；未生成不完整导出。") }
                     continue
+                }
+                guard current.serviceKind == nil, account.copilotIdentity == nil,
+                      ProviderCredentialPolicy.validAPIKey(secret) else {
+                    throw GatewayFailure(422, "专用授权凭据不能导出为 API Key。请使用完整加密备份。")
                 }
                 keysToExport.append((account.name, secret, account.enabled))
             }

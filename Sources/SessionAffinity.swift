@@ -210,12 +210,14 @@ private struct RoutingFingerprint: Codable {
         let allowedModels: [String]?
         let requestLimitPerMinute: Int?
         let maxConcurrentRequests: Int?
+        let copilotIdentity: CopilotIdentity?
         init(_ account: ProviderAccount) {
             id = account.id; secretRef = account.secretRef; enabled = account.enabled
             weight = account.weight; coolDownUntil = account.coolDownUntil
             allowedModels = account.allowedModels?.sorted()
             requestLimitPerMinute = account.requestLimitPerMinute
             maxConcurrentRequests = account.maxConcurrentRequests
+            copilotIdentity = account.copilotIdentity
         }
     }
     struct ProviderFingerprint: Codable {
@@ -226,12 +228,14 @@ private struct RoutingFingerprint: Codable {
         let models: [String]
         let accountRouting: String?
         let modelAliases: [String: String]?
+        let serviceKind: ProviderServiceKind?
         let accounts: [Account]
         init(_ provider: Provider) {
             id = provider.id; endpoint = provider.endpoint; protocolKind = provider.protocolKind.rawValue
             enabled = provider.enabled; models = provider.models.sorted()
             accountRouting = provider.accountRouting?.rawValue
             modelAliases = provider.modelAliases
+            serviceKind = provider.serviceKind
             accounts = provider.accounts.map(Account.init)
         }
     }

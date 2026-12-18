@@ -73,7 +73,7 @@ final class GatewayStore: ObservableObject {
             provider.enabled && provider.models.contains { model in
                 provider.accounts.contains { account in
                     account.enabled && account.weight > 0 && account.allows(model: model) &&
-                        !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+                        ProviderCredentialPolicy.valid(provider: provider, account: account, secret: SecretStore.shared.read("provider-secret-\(account.secretRef)"))
                 }
             }
         }.count
@@ -85,7 +85,7 @@ final class GatewayStore: ObservableObject {
                 guard item.id == id && item.enabled, let upstream = item.upstreamModel(for: requestedModel) else { return false }
                 return item.accounts.contains(where: { account in
                     account.enabled && account.weight > 0 && account.allows(model: upstream) &&
-                        !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
+                        ProviderCredentialPolicy.valid(provider: item, account: account, secret: SecretStore.shared.read("provider-secret-\(account.secretRef)"))
                 })
             })
         }
@@ -278,7 +278,7 @@ final class GatewayStore: ObservableObject {
                   !provider.name.isEmpty && provider.name.utf8.count <= 512 &&
                   provider.endpoint.utf8.count <= 4096 && EndpointPolicy.validate(provider.endpoint) == nil &&
                   provider.models.count <= 1000 && provider.accounts.count <= 256 && provider.defaultHeaders.count <= 128 &&
-                  provider.hasValidModelAliases &&
+                  provider.hasValidModelAliases && provider.hasValidServiceConfiguration &&
                   provider.defaultHeaders.allSatisfy { key, value in
                       HTTPParser.validHeaderName(key) && key.utf8.count <= 128 &&
                       !reservedHeaders.contains(key.lowercased()) && !key.lowercased().hasPrefix("proxy-") &&
@@ -289,6 +289,10 @@ final class GatewayStore: ObservableObject {
         for provider in state.providers {
             do { try GatewayOutboundPolicy.validateDefaultHeaders(provider.defaultHeaders) }
             catch { throw BackupError.malformed }
+            for account in provider.accounts {
+                if let secret = payload.secrets[account.secretRef],
+                   !ProviderCredentialPolicy.valid(provider: provider, account: account, secret: secret) { throw BackupError.malformed }
+            }
         }
         guard state.usage.allSatisfy({ record in
                   (0...Int(Int32.max)).contains(record.inputTokens) && (0...Int(Int32.max)).contains(record.outputTokens) &&
@@ -401,6 +405,9 @@ final class GatewayStore: ObservableObject {
     }
 
     func saveProvider(_ incoming: Provider, apiKey: String) {
+        guard incoming.serviceKind == nil, apiKey.isEmpty || ProviderCredentialPolicy.validAPIKey(apiKey) else {
+            lastServerError = "普通 API Key 字段不能保存专用授权凭据或结构化 JSON。"; return
+        }
         guard !persistenceBlocked && !restoreRecoveryBlocked else {
             lastServerError = "配置或恢复事务已锁定，供应商凭据未更改。"
             return
@@ -428,13 +435,64 @@ final class GatewayStore: ObservableObject {
         if let oldRef, oldRef != stagedRef { _ = SecretStore.shared.delete("provider-secret-\(oldRef)") }
     }
 
+    /// Commit only after browser device authorization and a successful read-only credential check.
+    /// This method performs no network work; stale editor/account generations cannot resurrect deleted data.
+    func commitCopilotLogin(_ credential: CopilotCredential, target: CopilotLoginTarget,
+                            providerName: String) throws -> String {
+        guard !persistenceBlocked, !restoreRecoveryBlocked, credential.isValid else { throw CopilotAuthError.invalidCredential }
+        var provider: Provider
+        if let providerID = target.providerID {
+            guard let current = state.providers.first(where: { $0.id == providerID }),
+                  current.serviceKind == .githubCopilot, current.hasValidServiceConfiguration else { throw CopilotAuthError.staleAccount }
+            provider = current
+        } else {
+            provider = Provider(name: providerName, endpoint: ProviderCredentialPolicy.copilotBase)
+            provider.serviceKind = .githubCopilot
+        }
+        var account: ProviderAccount
+        if let current = try target.replacement(in: provider, identity: credential.identity) {
+            account = current
+        } else {
+            let existingCopilotAccounts = target.providerID == nil ? state.providers.flatMap(\.accounts) : provider.accounts
+            guard !existingCopilotAccounts.contains(where: { $0.copilotIdentity?.id == credential.identity.id }),
+                  state.providers.flatMap(\.accounts).count < 512 else {
+                throw GatewayFailure(409, "该 GitHub 账号已存在，或已达到账号安全上限；请在原账号中重新授权。")
+            }
+            account = ProviderAccount(name: credential.identity.login)
+        }
+        let oldRef = target.replacing?.secretRef
+        let serialized = try credential.serialized()
+        let newRef = "copilot-\(UUID().uuidString.lowercased())"
+        guard SecretStore.shared.write(serialized, for: "provider-secret-\(newRef)") else { throw CopilotAuthError.unavailable }
+        account.secretRef = newRef
+        account.copilotIdentity = credential.identity
+        account.coolDownUntil = nil
+        if let index = provider.accounts.firstIndex(where: { $0.id == account.id }) { provider.accounts[index] = account }
+        else { provider.accounts.append(account) }
+        do { try commitProvider(provider, allowCreate: target.providerID == nil) }
+        catch {
+            if !persistenceBlocked { _ = SecretStore.shared.delete("provider-secret-\(newRef)") }
+            throw error
+        }
+        if let oldRef, oldRef != newRef {
+            if let previous = SecretStore.shared.read("provider-secret-\(oldRef)") {
+                Task { await CopilotTokenBroker.shared.invalidate(previous) }
+            }
+            _ = SecretStore.shared.delete("provider-secret-\(oldRef)")
+        }
+        return provider.id
+    }
+
     func commitProvider(_ incoming: Provider, allowCreate: Bool) throws {
         guard !persistenceBlocked else { throw GatewayFailure(503, "配置持久化被锁定") }
         let existing = state.providers.firstIndex(where: { $0.id == incoming.id })
         guard existing != nil || allowCreate else { throw GatewayFailure(409, "供应商已被删除") }
         guard existing != nil || state.providers.count < 200 else { throw GatewayFailure(413, "供应商数量达到安全上限") }
+        if let existing, state.providers[existing].serviceKind != incoming.serviceKind {
+            throw GatewayFailure(422, "认证类型不能通过普通供应商编辑转换，请新建专用供应商。")
+        }
         guard incoming.models.count <= 1000, incoming.accounts.count <= 256,
-              incoming.hasValidModelAliases,
+              incoming.hasValidModelAliases, incoming.hasValidServiceConfiguration,
               incoming.accounts.allSatisfy(\.hasValidModelAllowlist),
               incoming.accounts.allSatisfy(\.hasValidRuntimeStats),
               incoming.accounts.allSatisfy(\.hasValidRateLimit),
@@ -487,6 +545,7 @@ final class GatewayStore: ObservableObject {
     func importTransferredAPIKeys(_ entries: [TransferredAPIKey], providerID: String, intoProvider id: String) throws -> (added: Int, duplicates: Int) {
         guard !persistenceBlocked,
               let index = state.providers.firstIndex(where: { $0.id == id }),
+              state.providers[index].serviceKind == nil,
               APIKeyAccountTransfer.providerID(for: state.providers[index].name) == providerID else {
             throw GatewayFailure(409, "供应商已变化或配置当前不可安全写入，请重新打开迁移页。")
         }

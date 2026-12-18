@@ -5,6 +5,7 @@ struct ProviderListView: View {
     @ObservedObject var store: GatewayStore
     @State private var search = ""
     @State private var editor: ProviderDraftTarget?
+    @State private var copilotLogin = false
 
     private var visible: [Provider] {
         guard !search.isEmpty else { return store.state.providers }
@@ -28,6 +29,8 @@ struct ProviderListView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button { createCustom() } label: { Label("自定义 API", systemImage: "link") }
+                    Button("GitHub Copilot（设备授权）") { copilotLogin = true }
+                        .accessibilityIdentifier("add-copilot-device")
                     Divider()
                     ForEach(BuiltInProvider.allCases) { item in
                         Button(item.rawValue) { createBuiltIn(item) }
@@ -35,6 +38,9 @@ struct ProviderListView: View {
                 } label: { Label("添加", systemImage: "plus") }
                 .accessibilityLabel("添加供应商")
             }
+        }
+        .sheet(isPresented: $copilotLogin) {
+            NavigationStack { CopilotLoginView(store: store, providerID: nil, replacing: nil) }
         }
         .sheet(item: $editor) { target in
             NavigationStack {
@@ -66,6 +72,7 @@ private struct ProviderCard: View {
     let provider: Provider
     let edit: () -> Void
     @State private var accountTarget: AccountEditorTarget?
+    @State private var addCopilotAccount = false
 
     private var current: Provider { store.state.providers.first(where: { $0.id == provider.id }) ?? provider }
 
@@ -106,18 +113,26 @@ private struct ProviderCard: View {
                 Text(current.models.joined(separator: "  ·  "))
                     .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(3)
             }
-            Section("账户 JSON 迁移") {
-                NavigationLink {
-                    AccountTransferView(store: store, provider: current)
-                } label: {
-                    Label("选择性导入 / 导出 API Key 与账户", systemImage: "arrow.left.arrow.right.doc.on.clipboard")
+            if current.serviceKind == nil {
+                Section("账户 JSON 迁移") {
+                    NavigationLink {
+                        AccountTransferView(store: store, provider: current)
+                    } label: {
+                        Label("选择性导入 / 导出 API Key 与账户", systemImage: "arrow.left.arrow.right.doc.on.clipboard")
+                    }
                 }
+            } else {
+                Label("专用授权凭据仅支持完整加密备份，不能导出为普通 API Key JSON。", systemImage: "lock.shield")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("账户").font(.subheadline.weight(.semibold))
                     Spacer()
-                    Button { accountTarget = AccountEditorTarget(provider: current, account: nil) } label: {
+                    Button {
+                        if current.serviceKind == .githubCopilot { addCopilotAccount = true }
+                        else { accountTarget = AccountEditorTarget(provider: current, account: nil) }
+                    } label: {
                         Label("添加账户", systemImage: "plus.circle")
                     }.font(.caption)
                 }
@@ -153,6 +168,9 @@ private struct ProviderCard: View {
             ModelSyncPanel(store: store, provider: current)
         }
         .glassCard()
+        .sheet(isPresented: $addCopilotAccount) {
+            NavigationStack { CopilotLoginView(store: store, providerID: current.id, replacing: nil) }
+        }
         .sheet(item: $accountTarget) { target in
             NavigationStack {
                 ProviderAccountEditor(store: store, provider: target.provider, account: target.account)
@@ -195,12 +213,13 @@ struct ProviderEditorView: View {
                     .textInputAutocapitalization(.words)
                 TextField("API Base URL", text: $provider.endpoint)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .disabled(provider.serviceKind != nil)
                 if let message = EndpointPolicy.validate(provider.endpoint) {
                     Label(message, systemImage: "lock.shield").font(.footnote).foregroundStyle(.orange)
                 }
                 Picker("协议", selection: $provider.protocolKind) {
                     ForEach(ProviderProtocol.allCases) { kind in Text(kind.rawValue).tag(kind) }
-                }
+                }.disabled(provider.serviceKind != nil)
                 Picker("账户选路", selection: Binding(get: { provider.accountRouting ?? .rotate }, set: { provider.accountRouting = $0 })) {
                     ForEach(AccountRoutingStrategy.allCases) { strategy in Text(strategy.rawValue).tag(strategy) }
                 }
@@ -208,7 +227,7 @@ struct ProviderEditorView: View {
                     .font(.footnote).foregroundStyle(.secondary)
                 Toggle("启用供应商", isOn: $provider.enabled)
             }
-            Section("账户密钥") {
+            if provider.serviceKind == nil { Section("账户密钥") {
                 if provider.accounts.isEmpty {
                     Text("请使用供应商页面的账户操作添加凭据。")
                 } else {
@@ -217,8 +236,8 @@ struct ProviderEditorView: View {
                     Text("密钥通过系统钥匙串保存；不进入配置文件、日志或此页回显。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-            }
-            Section("自定义请求头") {
+            } }
+            if provider.serviceKind == nil { Section("自定义请求头") {
                 Text("仅接受安全的普通文本请求头；Authorization、API Key、Cookie、Host、代理及传输头均禁止覆盖。")
                     .font(.footnote).foregroundStyle(.secondary)
                 TextEditor(text: $headersJSON)
@@ -228,7 +247,7 @@ struct ProviderEditorView: View {
                     .accessibilityLabel("自定义请求头 JSON 对象")
                 Text("填写 JSON 对象，例如 {\"HTTP-Referer\": \"https://example.com\"}。")
                     .font(.caption).foregroundStyle(.secondary)
-            }
+            } }
             Section("模型") {
                 if provider.models.isEmpty { Text("尚未选择模型。模型发现不会自动启用。")
                     .font(.footnote).foregroundStyle(.secondary) }
@@ -257,10 +276,15 @@ struct ProviderEditorView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("认证集成") {
-                Label("本构建只支持 API Key 账户。供应商专用 OAuth / 浏览器登录尚未实现。", systemImage: "info.circle")
-                    .font(.footnote).foregroundStyle(.secondary)
-                Text("未来认证集成应在此注入实际授权适配器；当前不会展示可点击的伪登录操作。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                if provider.serviceKind == .githubCopilot {
+                    Label("GitHub 设备授权 · 原生文本 Chat 实验适配", systemImage: "checkmark.shield")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("端点和协议头已固定。请从账户设置重新授权；工具、媒体、Responses 和真实额度同步暂不支持。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Label("此供应商只支持 API Key。除独立 Copilot 设备授权入口外，其他专用授权尚未实现。", systemImage: "info.circle")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
             if let error { Section { Text(error).font(.footnote).foregroundStyle(.red) } }
             if !isNew {
@@ -353,6 +377,9 @@ struct ProviderEditorView: View {
         var stagedCredentialRef: String?
         var previousCredentialRef: String?
         if !apiKey.isEmpty {
+            guard saved.serviceKind == nil, ProviderCredentialPolicy.validAPIKey(apiKey) else {
+                self.error = "此字段只接受普通 API Key，不能粘贴授权 JSON 或设备会话。"; return
+            }
             guard !saved.accounts.isEmpty else {
                 self.error = "当前供应商没有可绑定密钥的账户。"; return
             }
@@ -392,6 +419,7 @@ struct ProviderAccountEditor: View {
     @State private var concurrentLimit: String
     @State private var deleteConfirm = false
     @State private var credentialError: String?
+    @State private var reauthorizeCopilot = false
 
     init(store: GatewayStore, provider: Provider, account: ProviderAccount?) {
         self.store = store; self.provider = provider; self.account = account
@@ -418,7 +446,14 @@ struct ProviderAccountEditor: View {
         Form {
             Section("账户") {
                 TextField("账户名称", text: $name)
-                SecureField("API Key（留空保留当前密钥）", text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
+                if provider.serviceKind == .githubCopilot {
+                    LabeledContent("授权身份", value: currentAccount?.copilotIdentity?.login ?? "未知")
+                    Button("重新进行 GitHub 设备授权") { reauthorizeCopilot = true }
+                    Text("专用凭据不能查看或粘贴替换；重新授权保留模型权限及 RPM/并发限制。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    SecureField("API Key（留空保留当前密钥）", text: $key).textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 Toggle("启用账户", isOn: $enabled)
                 Text("凭据存于钥匙串，不显示、不记录日志。多账户可用于轮换。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -475,6 +510,9 @@ struct ProviderAccountEditor: View {
             }
         }
         .navigationTitle(account == nil ? "添加账户" : "账户设置")
+        .sheet(isPresented: $reauthorizeCopilot) {
+            NavigationStack { CopilotLoginView(store: store, providerID: provider.id, replacing: currentAccount) }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -525,6 +563,9 @@ struct ProviderAccountEditor: View {
         var previousCredentialRef: String?
         var stagedCredentialRef: String?
         if !key.isEmpty {
+            guard current.serviceKind == nil, ProviderCredentialPolicy.validAPIKey(key), CopilotCredential.decode(key) == nil else {
+                credentialError = "此字段只接受普通 API Key，不能粘贴专用授权凭据。"; return
+            }
             previousCredentialRef = account?.secretRef
             let newRef = "api-key-\(UUID().uuidString.lowercased())"
             guard SecretStore.shared.write(key, for: "provider-secret-\(newRef)") else {
@@ -535,8 +576,9 @@ struct ProviderAccountEditor: View {
             stagedCredentialRef = newRef
         } else if enabled {
             do {
-                guard let existing = try SecretStore.shared.readRequired("provider-secret-\(item.secretRef)"), !existing.isEmpty else {
-                    credentialError = "启用账户必须先配置可读取的 API Key。"; return
+                guard let existing = try SecretStore.shared.readRequired("provider-secret-\(item.secretRef)"),
+                      ProviderCredentialPolicy.valid(provider: current, account: item, secret: existing) else {
+                    credentialError = "启用账户必须先配置类型正确、可读取的凭据。"; return
                 }
             } catch {
                 credentialError = "钥匙串暂不可访问，未保存账户状态。"; return
@@ -626,7 +668,11 @@ private struct ModelSyncPanel: View {
                     }
                 }
             }
-            if !latest.models.isEmpty {
+            if latest.serviceKind == .githubCopilot {
+                Text("专用适配的实际生成请通过已启动的网关显式调用；此处不自动探测或消耗额度。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !latest.models.isEmpty && latest.serviceKind == nil {
                 Divider()
                 Text("实际生成测试").font(.caption.weight(.semibold))
                 ForEach(latest.models, id: \.self) { model in
@@ -670,6 +716,32 @@ private struct ModelSyncPanel: View {
     @MainActor private func sync() async {
         isLoading = true; message = nil
         defer { isLoading = false }
+        if latest.serviceKind == .githubCopilot {
+            let snapshot = latest
+            guard snapshot.enabled, snapshot.hasValidServiceConfiguration,
+                  let account = snapshot.accounts.first(where: { item in
+                      item.enabled && item.weight > 0 && (item.allowedModels == nil || !(item.allowedModels ?? []).isEmpty) &&
+                      ProviderCredentialPolicy.valid(provider: snapshot, account: item, secret: SecretStore.shared.read("provider-secret-\(item.secretRef)"))
+                  }), let stored = SecretStore.shared.read("provider-secret-\(account.secretRef)") else {
+                message = "没有可用的 Copilot 授权账户。"; return
+            }
+            do {
+                let access = try await CopilotTokenBroker.shared.access(for: stored)
+                let currentBeforeFetch = store.state.providers.first(where: { $0.id == snapshot.id })
+                guard currentBeforeFetch == snapshot,
+                      SecretStore.shared.read("provider-secret-\(account.secretRef)") == stored else {
+                    message = "配置或授权凭据已变化，未发送目录请求。"; return
+                }
+                let ids = try await CopilotAPI().models(accessToken: access.token)
+                let currentAfterFetch = store.state.providers.first(where: { $0.id == snapshot.id })
+                guard currentAfterFetch == snapshot,
+                      SecretStore.shared.read("provider-secret-\(account.secretRef)") == stored else {
+                    message = "配置或授权凭据已变化，目录结果未应用。"; return
+                }
+                candidates = ids; message = "已读取 \(ids.count) 个候选；尚未自动加入。"
+            } catch { message = "Copilot 目录同步失败，请检查授权或订阅；未调用生成接口。" }
+            return
+        }
         guard EndpointPolicy.validate(latest.endpoint) == nil else {
             message = "端点无效：仅 HTTPS，或明确的本机 loopback HTTP。"; return
         }
@@ -678,7 +750,7 @@ private struct ModelSyncPanel: View {
         catch { message = "自定义请求头无效，已拒绝请求。"; return }
         guard let account = latest.accounts.first(where: { item in
             item.enabled && item.weight > 0 && (item.allowedModels == nil || !(item.allowedModels ?? []).isEmpty) &&
-                !(SecretStore.shared.read("provider-secret-\(item.secretRef)") ?? "").isEmpty
+                ProviderCredentialPolicy.valid(provider: latest, account: item, secret: SecretStore.shared.read("provider-secret-\(item.secretRef)"))
         }), let secret = SecretStore.shared.read("provider-secret-\(account.secretRef)"), !secret.isEmpty else {
             message = "没有已启用、配置有效且至少允许一个模型的 API Key 账户。"; return
         }
@@ -746,12 +818,12 @@ private struct ModelSyncPanel: View {
         defer { testingModel = nil }
         let started = Date()
         guard let current = store.state.providers.first(where: { $0.id == provider.id }),
-              current.enabled, EndpointPolicy.validate(current.endpoint) == nil else {
+              current.enabled, current.serviceKind == nil, EndpointPolicy.validate(current.endpoint) == nil else {
             testResult = "测试未发送：供应商已删除、停用或端点不安全。"; return
         }
         guard let account = current.accounts.first(where: { item in
             item.enabled && item.allows(model: model) &&
-                !(SecretStore.shared.read("provider-secret-\(item.secretRef)") ?? "").isEmpty
+                ProviderCredentialPolicy.valid(provider: current, account: item, secret: SecretStore.shared.read("provider-secret-\(item.secretRef)"))
         }), let secret = SecretStore.shared.read("provider-secret-\(account.secretRef)"), !secret.isEmpty else {
             testResult = "没有已启用、已配置且获准使用该模型的 API Key 账户。"; return
         }

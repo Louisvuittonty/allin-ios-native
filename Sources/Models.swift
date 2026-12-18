@@ -75,6 +75,8 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     var requestCount: Int = 0
     var failureCount: Int = 0
     var coolDownUntil: Date? = nil
+    /// Non-secret verified GitHub identity; the corresponding OAuth credential lives only in Keychain.
+    var copilotIdentity: CopilotIdentity? = nil
 
     mutating func recordAttempt(status: Int, credentialRef: String, at date: Date) {
         guard secretRef == credentialRef else { return }
@@ -149,6 +151,15 @@ struct Provider: Codable, Identifiable, Hashable {
     /// Public alias → exact upstream model ID. Legacy providers decode with no aliases.
     var modelAliases: [String: String]? = nil
     var defaultHeaders: [String: String] = [:]
+    var serviceKind: ProviderServiceKind? = nil
+
+    var hasValidServiceConfiguration: Bool {
+        if serviceKind == .githubCopilot {
+            return endpoint == ProviderCredentialPolicy.copilotBase && protocolKind == .openAI && defaultHeaders.isEmpty &&
+                accounts.allSatisfy { $0.copilotIdentity?.isValid == true }
+        }
+        return accounts.allSatisfy { $0.copilotIdentity == nil }
+    }
 
     func upstreamModel(for requestedName: String) -> String? {
         if modelAliases != nil && !hasValidModelAliases {

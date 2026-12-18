@@ -39,6 +39,19 @@ final class NavigationSmokeTests: XCTestCase {
             XCTAssertTrue(app.navigationBars[page.1].waitForExistence(timeout: 10),
                           "The native \(page.1) page must be reachable")
             capture(app, name: String(format: "%02d-page", index + 2))
+            if page.0 == "供应商" {
+                app.buttons["添加供应商"].tap()
+                let copilotEntry = app.buttons["add-copilot-device"]
+                XCTAssertTrue(copilotEntry.waitForExistence(timeout: 5))
+                copilotEntry.tap()
+                XCTAssertTrue(app.navigationBars["Copilot 授权"].waitForExistence(timeout: 5))
+                XCTAssertTrue(app.buttons["copilot-login-start"].exists)
+                XCTAssertFalse(app.buttons["copilot-login-save"].isEnabled, "No credential may be saved before explicit device authorization")
+                XCTAssertFalse(app.staticTexts["copilot-user-code"].exists, "Opening the page must not request a live device code")
+                capture(app, name: "03a-copilot-before-authorization")
+                app.buttons["copilot-login-cancel"].tap()
+                XCTAssertTrue(app.navigationBars["供应商"].waitForExistence(timeout: 5))
+            }
             if page.0 == "治理" {
                 XCTAssertTrue(app.descendants(matching: .any)["usage-hourly-records-chart"].waitForExistence(timeout: 5),
                               "Governance should expose the local hourly records chart")

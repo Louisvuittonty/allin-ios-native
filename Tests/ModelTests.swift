@@ -13,6 +13,20 @@ final class ModelTests: XCTestCase {
         XCTAssertThrowsError(try APIKeyAccountTransfer.parse(original, expectedProviderID: "anthropic"))
     }
 
+    func testPlainAPIKeyMigrationRejectsSerializedOrMalformedCredentialObjects() throws {
+        let payloads = ["{not-json", #"{"version":1,"githubToken":"fixture","identity":{}}"#, " [\"session-token\"]"]
+        for payload in payloads {
+            let escaped = try XCTUnwrap(String(data: JSONEncoder().encode(payload), encoding: .utf8))
+            let legacy = Data("{\"provider\":\"openai\",\"key\":\(escaped)}".utf8)
+            XCTAssertThrowsError(try APIKeyAccountTransfer.parse(legacy, expectedProviderID: "openai"))
+            XCTAssertThrowsError(try APIKeyAccountTransfer.export(providerID: "openai", providerName: "OpenAI",
+                keys: [("fixture", payload, true)]))
+        }
+        let ordinary = try APIKeyAccountTransfer.parse(Data(#"{"provider":"openai","key":"sk-safe-fixture-123"}"#.utf8),
+                                                       expectedProviderID: "openai")
+        XCTAssertEqual(ordinary.map(\.secret), ["sk-safe-fixture-123"])
+    }
+
     func testAccountModelAllowlistIsExactAndLegacyAccountsRemainUnrestricted() throws {
         let legacy = Data(#"{"id":"legacy","name":"Legacy","enabled":true,"weight":1,"secretRef":"legacy-ref","requestCount":0,"failureCount":0}"#.utf8)
         let decoded = try JSONDecoder().decode(ProviderAccount.self, from: legacy)
