@@ -81,8 +81,11 @@ final class ModelTests: XCTestCase {
     }
 
     func testLegacyUsageRecordsDecodeWithoutDiagnosticFactsAndFailureKindsAreBounded() throws {
-        let legacy = Data(#"{"model":"m","provider":"P","statusCode":200}"#.utf8)
+        let legacy = Data(#"{"id":"legacy-usage","time":"2026-12-17T10:00:00Z","model":"m","provider":"P","statusCode":200,"inputTokens":12,"outputTokens":3,"durationMs":42,"note":""}"#.utf8)
         let decoded = try JSONDecoder.allIn.decode(UsageRecord.self, from: legacy)
+        XCTAssertEqual(decoded.id, "legacy-usage")
+        XCTAssertEqual(decoded.safeTokenTotal, 15)
+        XCTAssertTrue(decoded.hasValidDiagnosticFacts)
         XCTAssertNil(decoded.executionState)
         XCTAssertNil(decoded.responsePhase)
         XCTAssertNil(decoded.failureKind)
@@ -95,6 +98,8 @@ final class ModelTests: XCTestCase {
             executionState: .responseObserved, responsePhase: .headersObserved)
         XCTAssertFalse(malformed.hasValidDiagnosticFacts, "An incomplete 2xx response cannot be recorded as fully completed")
         malformed.statusCode = 429
+        XCTAssertFalse(malformed.hasValidDiagnosticFacts, "A new diagnostic rejection must include a failure classification")
+        malformed.failureKind = .rateLimit
         XCTAssertTrue(malformed.hasValidDiagnosticFacts)
         malformed.failureKind = .authorization
         XCTAssertFalse(malformed.hasValidDiagnosticFacts, "Failure classification must agree with the recorded status")
