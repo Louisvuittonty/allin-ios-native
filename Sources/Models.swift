@@ -136,7 +136,32 @@ struct Provider: Codable, Identifiable, Hashable {
     var accounts: [ProviderAccount] = []
     /// `nil` preserves legacy weighted rotation for old configurations.
     var accountRouting: AccountRoutingStrategy? = nil
+    /// Public alias → exact upstream model ID. Legacy providers decode with no aliases.
+    var modelAliases: [String: String]? = nil
     var defaultHeaders: [String: String] = [:]
+
+    func upstreamModel(for requestedName: String) -> String? {
+        if modelAliases != nil && !hasValidModelAliases {
+            return models.contains(requestedName) ? requestedName : nil
+        }
+        if let alias = modelAliases?[requestedName] {
+            guard alias != requestedName, models.contains(alias) else { return nil }
+            return alias
+        }
+        return models.contains(requestedName) ? requestedName : nil
+    }
+
+    var hasValidModelAliases: Bool {
+        guard let modelAliases else { return true }
+        return modelAliases.count <= 128 && modelAliases.allSatisfy { alias, upstream in
+            !alias.isEmpty && alias == alias.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            alias.utf8.count <= 320 && !alias.contains("/") &&
+            !alias.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
+            !upstream.isEmpty && upstream.utf8.count <= 512 &&
+            !upstream.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
+            !models.contains(alias) && models.contains(upstream)
+        }
+    }
 }
 
 enum RouteStrategy: String, Codable, CaseIterable, Identifiable {

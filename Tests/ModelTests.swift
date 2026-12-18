@@ -105,6 +105,26 @@ final class ModelTests: XCTestCase {
         XCTAssertTrue(malformed.hasValidDiagnosticFacts)
     }
 
+    func testProviderModelAliasesAreExplicitValidatedAndLegacyCompatible() throws {
+        let legacy = Data(#"{"id":"provider","name":"P","endpoint":"https://example.invalid/v1","protocolKind":"OpenAI-compatible","models":["actual"],"enabled":true,"accounts":[],"defaultHeaders":{}}"#.utf8)
+        let decoded = try JSONDecoder.allIn.decode(Provider.self, from: legacy)
+        XCTAssertNil(decoded.modelAliases)
+        XCTAssertEqual(decoded.upstreamModel(for: "actual"), "actual")
+        XCTAssertNil(decoded.upstreamModel(for: "public-name"))
+
+        var provider = decoded
+        provider.modelAliases = ["fast": "actual"]
+        XCTAssertTrue(provider.hasValidModelAliases)
+        XCTAssertEqual(provider.upstreamModel(for: "fast"), "actual")
+        provider.modelAliases = ["fast/model": "actual"]
+        XCTAssertFalse(provider.hasValidModelAliases, "Aliases cannot collide with provider/model routing syntax")
+        XCTAssertNil(provider.upstreamModel(for: "fast/model"))
+        provider.modelAliases = ["actual": "actual"]
+        XCTAssertFalse(provider.hasValidModelAliases, "An alias cannot shadow a real model ID")
+        provider.modelAliases = ["fast": "missing"]
+        XCTAssertFalse(provider.hasValidModelAliases, "Aliases only target configured upstream models")
+    }
+
     func testAccountRequestWindowUsesRollingMonotonicSixtySeconds() {
         var window = AccountRequestWindow()
         XCTAssertTrue(window.reserve(limit: 1, now: 10))
@@ -353,7 +373,9 @@ final class ModelTests: XCTestCase {
         var state = PersistentState()
         state.gateway.enabled = false
         let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17, maxConcurrentRequests: 2)
-        state.providers = [Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])]
+        var provider = Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])
+        provider.modelAliases = ["fast": "m"]
+        state.providers = [provider]
         state.usage = [UsageRecord(model: "m", provider: "Fixture", statusCode: 429,
             executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit)]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
@@ -370,6 +392,7 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.allowedModels, ["m"])
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.requestLimitPerMinute, 17)
         XCTAssertEqual(opened.state.providers.first?.accounts.first?.maxConcurrentRequests, 2)
+        XCTAssertEqual(opened.state.providers.first?.modelAliases, ["fast": "m"])
         XCTAssertEqual(opened.state.usage.first?.executionState, .responseObserved)
         XCTAssertEqual(opened.state.usage.first?.responsePhase, .headersObserved)
         XCTAssertEqual(opened.state.usage.first?.failureKind, .rateLimit)
@@ -508,6 +531,15 @@ final class ModelTests: XCTestCase {
         let changedConcurrencyConfiguration = concurrencyStore.observeConfiguration(enabled: true, providers: [changedConcurrency], groups: [])
         XCTAssertNotEqual(changedConcurrencyConfiguration, cappedConfiguration)
         XCTAssertNil(concurrencyStore.target(for: cappedKey, now: 2061), "Changing account concurrency cap retires old session targets")
+        var aliasStore = SessionAffinityStore()
+        let baseAliasConfiguration = aliasStore.observeConfiguration(enabled: true, providers: [provider], groups: [])
+        let aliasKey = try XCTUnwrap(aliasStore.key(headers: ["x-session-id": "alias-change"], body: [:], protocolKind: .chat, model: "p/m"))
+        let aliasReservation = try XCTUnwrap(aliasStore.reserve(aliasKey, configuration: baseAliasConfiguration, now: 2065, proposedTarget: { target }).0)
+        aliasStore.bind(aliasReservation, target: target, configuration: baseAliasConfiguration, now: 2065)
+        var aliasedProvider = provider; aliasedProvider.modelAliases = ["fast": "m"]
+        let aliasedConfiguration = aliasStore.observeConfiguration(enabled: true, providers: [aliasedProvider], groups: [])
+        XCTAssertNotEqual(aliasedConfiguration, baseAliasConfiguration)
+        XCTAssertNil(aliasStore.target(for: aliasKey, now: 2066), "Changing model aliases retires old session targets")
         var strategyStore = SessionAffinityStore()
         var usageProvider = provider; usageProvider.accountRouting = .usage
         let usageConfiguration = strategyStore.observeConfiguration(enabled: true, providers: [usageProvider], groups: [])

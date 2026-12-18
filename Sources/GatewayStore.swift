@@ -80,10 +80,11 @@ final class GatewayStore: ObservableObject {
     }
     var modelCount: Int { publicModelCatalog.count }
     var publicModelCatalog: [(id: String, name: String, owner: String)] {
-        func usableProvider(_ id: String, for model: String) -> Provider? {
+        func usableProvider(_ id: String, for requestedModel: String) -> Provider? {
             state.providers.first(where: { item in
-                item.id == id && item.enabled && item.accounts.contains(where: { account in
-                    account.enabled && account.weight > 0 && account.allows(model: model) &&
+                guard item.id == id && item.enabled, let upstream = item.upstreamModel(for: requestedModel) else { return false }
+                return item.accounts.contains(where: { account in
+                    account.enabled && account.weight > 0 && account.allows(model: upstream) &&
                         !(SecretStore.shared.read("provider-secret-\(account.secretRef)") ?? "").isEmpty
                 })
             })
@@ -93,11 +94,16 @@ final class GatewayStore: ObservableObject {
             for name in Set(item.models).sorted() where !name.isEmpty && usableProvider(item.id, for: name) != nil {
                 models.append(("\(item.id)/\(name)", name, item.name))
             }
+            if item.hasValidModelAliases {
+                for alias in (item.modelAliases ?? [:]).keys.sorted() where usableProvider(item.id, for: alias) != nil {
+                    models.append(("\(item.id)/\(alias)", alias, item.name))
+                }
+            }
         }
         for group in state.groups where group.enabled {
             let members = group.members.filter { member in
                 guard member.enabled, let target = usableProvider(member.providerID, for: member.model) else { return false }
-                return target.models.contains(member.model)
+                return target.upstreamModel(for: member.model) != nil
             }
             let canResolve: Bool
             if group.strategy == .manual {
@@ -270,6 +276,7 @@ final class GatewayStore: ObservableObject {
                   !provider.name.isEmpty && provider.name.utf8.count <= 512 &&
                   provider.endpoint.utf8.count <= 4096 && EndpointPolicy.validate(provider.endpoint) == nil &&
                   provider.models.count <= 1000 && provider.accounts.count <= 256 && provider.defaultHeaders.count <= 128 &&
+                  provider.hasValidModelAliases &&
                   provider.defaultHeaders.allSatisfy { key, value in
                       HTTPParser.validHeaderName(key) && key.utf8.count <= 128 &&
                       !reservedHeaders.contains(key.lowercased()) && !key.lowercased().hasPrefix("proxy-") &&
@@ -425,6 +432,7 @@ final class GatewayStore: ObservableObject {
         guard existing != nil || allowCreate else { throw GatewayFailure(409, "供应商已被删除") }
         guard existing != nil || state.providers.count < 200 else { throw GatewayFailure(413, "供应商数量达到安全上限") }
         guard incoming.models.count <= 1000, incoming.accounts.count <= 256,
+              incoming.hasValidModelAliases,
               incoming.accounts.allSatisfy(\.hasValidModelAllowlist),
               incoming.accounts.allSatisfy(\.hasValidRuntimeStats),
               incoming.accounts.allSatisfy(\.hasValidRateLimit),

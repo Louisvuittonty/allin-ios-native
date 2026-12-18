@@ -176,6 +176,7 @@ struct ProviderEditorView: View {
     @State private var apiKey = ""
     @State private var manualModel = ""
     @State private var headersJSON: String
+    @State private var modelAliasesJSON: String
     @State private var error: String?
     @State private var confirmDelete = false
 
@@ -183,6 +184,8 @@ struct ProviderEditorView: View {
         self.store = store; self.originalProvider = provider; _provider = State(initialValue: provider); self.isNew = isNew
         let data = (try? JSONSerialization.data(withJSONObject: provider.defaultHeaders, options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
         _headersJSON = State(initialValue: String(data: data, encoding: .utf8) ?? "{}")
+        let aliasData = (try? JSONSerialization.data(withJSONObject: provider.modelAliases ?? [:], options: [.prettyPrinted, .sortedKeys])) ?? Data("{}".utf8)
+        _modelAliasesJSON = State(initialValue: String(data: aliasData, encoding: .utf8) ?? "{}")
     }
 
     var body: some View {
@@ -242,6 +245,17 @@ struct ProviderEditorView: View {
                 if provider.models.isEmpty { Text("也可在供应商详情中安全同步候选列表，再逐个选取。")
                     .font(.footnote).foregroundStyle(.secondary) }
             }
+            Section("模型别名") {
+                Text("将客户端使用的别名映射为一个已启用的上游模型 ID。调用格式为供应商 ID/别名；网关目录只公开可用账户可访问的别名。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                TextEditor(text: $modelAliasesJSON)
+                    .font(.system(.footnote, design: .monospaced))
+                    .frame(minHeight: 90)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityLabel("模型别名 JSON 对象")
+                Text("JSON 对象格式：{\"fast\": \"actual-model-id\"}。别名不可包含斜线，目标必须存在于上方模型列表。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("认证集成") {
                 Label("本构建只支持 API Key 账户。供应商专用 OAuth / 浏览器登录尚未实现。", systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -280,6 +294,17 @@ struct ProviderEditorView: View {
         return headers
     }
 
+    private func parsedModelAliases() throws -> [String: String] {
+        let trimmed = modelAliasesJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        let data = Data((trimmed.isEmpty ? "{}" : trimmed).utf8)
+        guard let values = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              values.count <= 128,
+              values.allSatisfy({ $0.value is String }) else {
+            throw GatewayFailure(422, "模型别名必须是最多 128 项的 JSON 字符串对象。")
+        }
+        return values.mapValues { $0 as! String }
+    }
+
     private func addManualModel() {
         let candidate = manualModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if !candidate.isEmpty && !provider.models.contains(candidate) { provider.models.append(candidate) }
@@ -291,12 +316,20 @@ struct ProviderEditorView: View {
         saved.name = saved.name.trimmingCharacters(in: .whitespacesAndNewlines)
         saved.endpoint = saved.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let editedHeaders: [String: String]
+        let editedAliases: [String: String]
         do {
             editedHeaders = try parsedDefaultHeaders()
+            editedAliases = try parsedModelAliases()
         } catch let failure as GatewayFailure {
             self.error = failure.message; return
         } catch {
-            self.error = "自定义请求头 JSON 无效，未保存。"; return
+            self.error = "供应商 JSON 配置无效，未保存。"; return
+        }
+        var aliasCandidate = provider
+        aliasCandidate.modelAliases = editedAliases.isEmpty ? nil : editedAliases
+        guard aliasCandidate.hasValidModelAliases else {
+            self.error = "模型别名无效：最多 128 项，不可为空、含斜线/控制字符或与真实模型重名；目标必须映射到上方模型。"
+            return
         }
         if !isNew {
             guard let current = store.state.providers.first(where: { $0.id == provider.id }) else {
@@ -310,9 +343,11 @@ struct ProviderEditorView: View {
             if provider.accountRouting != originalProvider.accountRouting { saved.accountRouting = provider.accountRouting }
             if provider.enabled != originalProvider.enabled { saved.enabled = provider.enabled }
             if provider.models != originalProvider.models { saved.models = provider.models }
+            if editedAliases != (originalProvider.modelAliases ?? [:]) { saved.modelAliases = editedAliases.isEmpty ? nil : editedAliases }
             if editedHeaders != originalProvider.defaultHeaders { saved.defaultHeaders = editedHeaders }
         } else {
             saved.defaultHeaders = editedHeaders
+            saved.modelAliases = editedAliases.isEmpty ? nil : editedAliases
         }
         if isNew && saved.accounts.isEmpty { saved.accounts = [ProviderAccount(name: "API Key")] }
         var stagedCredentialRef: String?

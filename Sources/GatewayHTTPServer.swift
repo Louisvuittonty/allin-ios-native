@@ -313,9 +313,10 @@ actor GatewayRouter {
         let state = config.state
         func target(_ member: RouteMember) -> ResolvedTarget? {
             guard member.enabled, let p = state.providers.first(where: { $0.id == member.providerID }),
-                  p.enabled, p.models.contains(member.model), !usableAccounts(p, model: member.model, config: config,
+                  p.enabled, let upstream = p.upstreamModel(for: member.model),
+                  !usableAccounts(p, model: upstream, config: config,
                     respectAccountLimits: respectAccountLimits).isEmpty else { return nil }
-            return ResolvedTarget(provider: p, model: member.model)
+            return ResolvedTarget(provider: p, model: upstream)
         }
         if model.hasPrefix("group/") {
             guard let group = state.groups.first(where: { $0.id == String(model.dropFirst(6)) && $0.enabled }) else { return [] }
@@ -342,14 +343,19 @@ actor GatewayRouter {
         }
         if let slash = model.firstIndex(of: "/") {
             let id = String(model[..<slash]), name = String(model[model.index(after: slash)...])
-            guard let p = state.providers.first(where: { $0.id == id && $0.enabled && $0.models.contains(name) }),
-                  !usableAccounts(p, model: name, config: config, respectAccountLimits: respectAccountLimits).isEmpty else { return [] }
-            return [ResolvedTarget(provider: p, model: name)]
+            guard let p = state.providers.first(where: { $0.id == id && $0.enabled }),
+                  let upstream = p.upstreamModel(for: name),
+                  !usableAccounts(p, model: upstream, config: config, respectAccountLimits: respectAccountLimits).isEmpty else { return [] }
+            return [ResolvedTarget(provider: p, model: upstream)]
         }
         guard state.gateway.allowBareModelNames else { return [] }
-        return Array(state.providers.filter { $0.enabled && $0.models.contains(model) &&
-            !usableAccounts($0, model: model, config: config, respectAccountLimits: respectAccountLimits).isEmpty }
-            .prefix(64).map { ResolvedTarget(provider: $0, model: model) })
+        return Array(state.providers.filter { provider in
+            guard provider.enabled, let upstream = provider.upstreamModel(for: model) else { return false }
+            return !usableAccounts(provider, model: upstream, config: config, respectAccountLimits: respectAccountLimits).isEmpty
+        }.prefix(64).compactMap { provider in
+            guard let upstream = provider.upstreamModel(for: model) else { return nil }
+            return ResolvedTarget(provider: provider, model: upstream)
+        })
     }
     private func advance(_ key: String, count: Int) -> Int {
         let value = nextIndex[key, default: 0] % count
@@ -396,6 +402,12 @@ actor GatewayRouter {
         for p in config.state.providers where p.enabled {
             for model in Set(p.models).sorted() where !model.isEmpty && !usableAccounts(p, model: model, config: config).isEmpty {
                 data.append(["id": p.id + "/" + model, "object": "model", "created": 0, "owned_by": p.name])
+            }
+            if p.hasValidModelAliases {
+                for (alias, upstream) in (p.modelAliases ?? [:]).sorted(by: { $0.key < $1.key })
+                    where !usableAccounts(p, model: upstream, config: config).isEmpty {
+                    data.append(["id": p.id + "/" + alias, "object": "model", "created": 0, "owned_by": p.name])
+                }
             }
         }
         for group in config.state.groups where group.enabled {

@@ -380,6 +380,50 @@ final class GatewayTests: XCTestCase {
         XCTAssertNil(record.ledgerSafe.accountCredentialRef, "Persisted diagnostic records must be credential-free")
     }
 
+    func testLoopbackProviderModelAliasCatalogRoutesToExactAllowedUpstreamModel() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var aliased = makeProvider("alias-provider", port: upstream.port)
+        aliased.models = ["actual-model"]
+        aliased.modelAliases = ["fast": "actual-model"]
+        aliased.accounts = [ProviderAccount(id: "allowed", name: "Allowed", secretRef: "alias-secret",
+            allowedModels: ["actual-model"])]
+        var denied = makeProvider("denied-alias", port: upstream.port)
+        denied.models = ["actual-model"]
+        denied.modelAliases = ["fast": "actual-model"]
+        denied.accounts = [ProviderAccount(id: "blocked", name: "Blocked", secretRef: "denied-secret",
+            allowedModels: ["other-model"])]
+        var state = makeConfig([aliased, denied]).state
+        state.gateway.allowBareModelNames = true
+        state.groups = [RouteGroup(id: "alias-group", name: "Alias group", strategy: .failover,
+            members: [RouteMember(providerID: "alias-provider", model: "fast")])]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: "fixture-gateway", secrets: [
+            "alias-secret": "fixture-alias-key", "denied-secret": "fixture-denied-key"
+        ])
+        let server = try await gateway(config); defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+        let (catalogBody, catalogStatus) = try await call(port, "/v1/models")
+        XCTAssertEqual(catalogStatus, 200)
+        let catalog = try XCTUnwrap(JSONSerialization.jsonObject(with: catalogBody) as? [String: Any])
+        let ids = try XCTUnwrap((catalog["data"] as? [[String: Any]])?.compactMap { $0["id"] as? String })
+        XCTAssertTrue(ids.contains("alias-provider/fast"))
+        XCTAssertFalse(ids.contains("denied-alias/fast"), "Aliases are not advertised when no account permits their upstream model")
+
+        for requested in ["alias-provider/fast", "group/alias-group", "fast"] {
+            let (_, status) = try await call(port, "/v1/chat/completions", body: [
+                "model": requested, "messages": [["role": "user", "content": "fixture"]]
+            ])
+            XCTAssertEqual(status, 200)
+            let upstreamRequest = try XCTUnwrap(upstream.requests.last)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: upstreamRequest.body) as? [String: Any])
+            XCTAssertEqual(body["model"] as? String, "actual-model", "Only the exact configured upstream ID is sent")
+        }
+        let (_, deniedStatus) = try await call(port, "/v1/chat/completions", body: [
+            "model": "denied-alias/fast", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(deniedStatus, 404)
+        XCTAssertEqual(upstream.requestCount, 3, "A denied alias never reaches upstream")
+    }
+
     func testLoopbackPerAccountModelAllowlistControlsCatalogAndEveryRouteShape() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         provider.accounts = [
