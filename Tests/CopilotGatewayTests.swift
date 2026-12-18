@@ -75,8 +75,9 @@ final class CopilotGatewayTests: XCTestCase {
     }
 
     private func apiStub(_ gate: CopilotGatewayGate? = nil, entered: XCTestExpectation? = nil) throws -> CopilotGatewayAPIStub {
+        // The API requires whole Unix seconds; a fractional Date would fail before mock inference.
         let body = try JSONSerialization.data(withJSONObject: ["token": access,
-            "expires_at": Date().timeIntervalSince1970 + 3600])
+            "expires_at": Int(Date().timeIntervalSince1970) + 3600])
         return CopilotGatewayAPIStub(reply: CopilotHTTPReply(status: 200, contentType: "application/json", body: body),
                                      entered: entered, gate: gate)
     }
