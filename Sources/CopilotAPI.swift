@@ -1,7 +1,7 @@
 import Foundation
 import CoreFoundation
 
-struct CopilotHTTPReply: CustomStringConvertible, CustomDebugStringConvertible {
+struct CopilotHTTPReply: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     let status: Int
     let contentType: String
     let body: Data
@@ -188,6 +188,24 @@ struct CopilotAPI {
             if seen.insert(id).inserted { result.append(id) }
         }
         return result
+    }
+
+    /// Optional user-triggered read-only allowance lookup; uses GitHub OAuth, never the inference token.
+    func allowance(githubToken: String, observedAt: Date = Date()) async throws -> CopilotAllowance? {
+        try Self.validateGitHubToken(githubToken)
+        guard observedAt.timeIntervalSince1970.isFinite else { throw CopilotAuthError.invalidResponse }
+        var request = try Self.request("https://api.github.com/copilot_internal/user")
+        request.timeoutInterval = 10
+        request.setValue("token \(githubToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(Self.editorVersion, forHTTPHeaderField: "Editor-Version")
+        request.setValue(Self.pluginVersion, forHTTPHeaderField: "Editor-Plugin-Version")
+        request.setValue(Self.integrationID, forHTTPHeaderField: "Copilot-Integration-Id")
+        let reply = try await perform(request, limit: 256 * 1024)
+        guard reply.status == 200 else {
+            try Self.requireSuccess(reply.status)
+            throw CopilotAuthError.invalidResponse
+        }
+        return CopilotAllowance.parse(try Self.object(reply), observedAt: observedAt)
     }
 
     private static func request(_ address: String, body: [String: String]? = nil,

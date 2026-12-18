@@ -624,6 +624,8 @@ private struct ModelSyncPanel: View {
     @State private var testingModel: String?
     @State private var pendingTestModel: String?
     @State private var testResult: String?
+    @State private var allowanceLoading = false
+    @State private var allowanceMessage: String?
 
     private var filtered: [String] {
         guard !query.isEmpty else { return candidates }
@@ -669,8 +671,20 @@ private struct ModelSyncPanel: View {
                 }
             }
             if latest.serviceKind == .githubCopilot {
-                Text("专用适配的实际生成请通过已启动的网关显式调用；此处不自动探测或消耗额度。")
+                Text("实际生成请通过已启动的网关显式调用，不自动探测或调用；订阅额度仅在你点击只读检查后查询。")
                     .font(.caption).foregroundStyle(.secondary)
+                Button {
+                    Task { await refreshCopilotAllowance() }
+                } label: {
+                    if allowanceLoading { ProgressView().controlSize(.small) }
+                    else { Label("检查订阅额度（只读）", systemImage: "chart.bar.xaxis") }
+                }
+                .font(.caption)
+                .disabled(allowanceLoading || isLoading)
+                if let allowanceMessage {
+                    Text(allowanceMessage).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if !latest.models.isEmpty && latest.serviceKind == nil {
                 Divider()
@@ -711,6 +725,60 @@ private struct ModelSyncPanel: View {
             } message: {
                 Text("将向 \(latest.name) 的 \(pendingTestModel ?? "所选模型") 发送一次真实生成请求，可能产生费用或消耗额度。仅在你确认后发送；提示词固定且不会保存响应。")
             }
+    }
+
+    @MainActor private func refreshCopilotAllowance() async {
+        guard !allowanceLoading else { return }
+        let snapshot = latest
+        guard snapshot.enabled, snapshot.serviceKind == .githubCopilot,
+              snapshot.hasValidServiceConfiguration,
+              let account = snapshot.accounts.first(where: { item in
+                  item.enabled && item.weight > 0 && (item.allowedModels == nil || !(item.allowedModels ?? []).isEmpty) &&
+                  ProviderCredentialPolicy.valid(provider: snapshot, account: item,
+                      secret: SecretStore.shared.read("provider-secret-\(item.secretRef)"))
+              }), let stored = SecretStore.shared.read("provider-secret-\(account.secretRef)"),
+              let credential = CopilotCredential.decode(stored) else {
+            allowanceMessage = "没有可用的 Copilot 授权账户。"
+            return
+        }
+        allowanceLoading = true; allowanceMessage = nil
+        defer { allowanceLoading = false }
+        do {
+            guard store.state.providers.first(where: { $0.id == snapshot.id }) == snapshot,
+                  SecretStore.shared.read("provider-secret-\(account.secretRef)") == stored else {
+                allowanceMessage = "配置或授权凭据已变化，未发送额度请求。"; return
+            }
+            let result = try await CopilotAPI().allowance(githubToken: credential.githubToken)
+            guard store.state.providers.first(where: { $0.id == snapshot.id }) == snapshot,
+                  SecretStore.shared.read("provider-secret-\(account.secretRef)") == stored else {
+                allowanceMessage = "配置或授权凭据已变化，额度结果未应用。"; return
+            }
+            guard let result else {
+                allowanceMessage = "GitHub 未返回可读取的额度数据；这不代表额度为零。"; return
+            }
+            let number: (Double) -> String = { value in
+                let formatter = NumberFormatter(); formatter.numberStyle = .decimal
+                formatter.maximumFractionDigits = 1; formatter.minimumFractionDigits = 0
+                return formatter.string(from: NSNumber(value: value)) ?? "—"
+            }
+            let names = ["premium_interactions": "高级请求", "chat": "聊天", "completions": "代码补全"]
+            var parts: [String] = []
+            if let remaining = result.remaining {
+                parts.append("余额：\(number(remaining)) \(result.unit.rawValue)")
+            }
+            parts += result.windows.map { window in
+                let title = names[window.name] ?? window.name
+                let reset = window.resetAt.map { " · 重置 \($0)" } ?? ""
+                return "\(title)：\(number(window.remainingPercent))%\(reset)"
+            }
+            allowanceMessage = parts.isEmpty
+                ? "未报告可显示的额度；不能据此认定为零。"
+                : "\(account.name) · \(parts.joined(separator: "；")) · 读取于 \(result.observedAt.formatted(date: .omitted, time: .shortened))"
+        } catch let error as CopilotAuthError {
+            allowanceMessage = error.localizedDescription
+        } catch {
+            allowanceMessage = "额度读取失败；未调用模型生成接口。"
+        }
     }
 
     @MainActor private func sync() async {
