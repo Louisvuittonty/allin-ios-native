@@ -39,6 +39,12 @@ final class NavigationSmokeTests: XCTestCase {
             XCTAssertTrue(app.navigationBars[page.1].waitForExistence(timeout: 10),
                           "The native \(page.1) page must be reachable")
             capture(app, name: String(format: "%02d-page", index + 2))
+            if page.0 == "治理" {
+                XCTAssertTrue(app.descendants(matching: .any)["usage-hourly-records-chart"].waitForExistence(timeout: 5),
+                              "Governance should expose the local hourly records chart")
+                XCTAssertTrue(app.staticTexts["usage-hourly-empty"].exists,
+                              "A fresh local ledger should show the hourly chart empty state")
+            }
         }
 
         let settings = app.buttons["设置"].firstMatch
