@@ -38,7 +38,7 @@ struct GovernanceView: View {
     private var hourlyChart: some View {
         Chart(UsageAggregation.hourly(filteredRows)) { bucket in
             BarMark(x: .value("本地小时", bucket.hour), y: .value("记录", bucket.recordCount))
-                .foregroundStyle(bucket.failureCount > 0 ? .orange.gradient : .indigo.gradient)
+                .foregroundStyle(bucket.failureCount > 0 ? Color.orange : Color.indigo)
                 .cornerRadius(3)
         }
         .frame(height: 155)
