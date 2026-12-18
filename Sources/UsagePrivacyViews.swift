@@ -2,13 +2,6 @@ import SwiftUI
 import Charts
 import Foundation
 
-private struct DailyUsage: Identifiable {
-    let date: Date
-    let requests: Int
-    let tokens: Int
-    var id: Date { date }
-}
-
 struct GovernanceView: View {
     @ObservedObject var store: GatewayStore
     @State private var confirmClear = false
@@ -24,16 +17,12 @@ struct GovernanceView: View {
             (cutoff == nil || row.time >= cutoff!) && (selectedProvider == "全部" || row.provider == selectedProvider)
         }.sorted { $0.time > $1.time }
     }
-    private var daily: [DailyUsage] {
-        let grouped = Dictionary(grouping: filteredRows) { Calendar.current.startOfDay(for: $0.time) }
-        return grouped.map { day, rows in
-            DailyUsage(date: day, requests: rows.count,
-                       tokens: rows.reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) })
-        }.sorted { $0.date < $1.date }
-    }
+    private var daily: [DailyUsageBucket] { UsageAggregation.daily(filteredRows) }
+    private var observedDaily: [DailyUsageBucket] { UsageAggregation.observedDailyTokens(filteredRows) }
     private var successful: Int { filteredRows.filter { (200..<400).contains($0.statusCode) }.count }
     private var failures: Int { filteredRows.filter { $0.statusCode >= 400 }.count }
-    private var filteredTokens: Int { filteredRows.reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) } }
+    private var filteredTokens: Int { UsageAggregation.observedTokenTotal(filteredRows) }
+    private var filteredUnobservedTokenRecords: Int { UsageAggregation.unobservedTokenRecordCount(filteredRows) }
 
     private var hourlyChart: some View {
         Chart(UsageAggregation.hourly(filteredRows)) { bucket in
@@ -80,22 +69,29 @@ struct GovernanceView: View {
                     .font(.subheadline).foregroundStyle(.secondary).frame(height: 90, alignment: .center)
             } else {
                 Chart(daily) { item in
-                    BarMark(x: .value("日期", item.date, unit: .day), y: .value("请求", item.requests))
+                    BarMark(x: .value("日期", item.date, unit: .day), y: .value("记录", item.recordCount))
                         .foregroundStyle(.indigo.gradient).cornerRadius(5)
                 }
                 .frame(height: 190)
                 .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
                 .chartYAxis { AxisMarks(position: .leading) }
                 Divider()
-                Text("累计 Token 趋势").font(.subheadline.weight(.medium))
-                Chart(daily) { item in
-                    LineMark(x: .value("日期", item.date, unit: .day), y: .value("Token", item.tokens))
-                        .foregroundStyle(.cyan).interpolationMethod(.catmullRom)
-                    PointMark(x: .value("日期", item.date, unit: .day), y: .value("Token", item.tokens))
-                        .foregroundStyle(.cyan)
+                Text("每日已观测 Token").font(.subheadline.weight(.medium))
+                if observedDaily.isEmpty {
+                    Text("此范围无上游明确回报的 Token 数据；未知用量不会显示为 0。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                } else {
+                    Text("未观测用量不会作为 0 Token 计入曲线。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    Chart(observedDaily) { item in
+                        LineMark(x: .value("日期", item.date, unit: .day), y: .value("已观测 Token", item.observedTokens))
+                            .foregroundStyle(.cyan).interpolationMethod(.catmullRom)
+                        PointMark(x: .value("日期", item.date, unit: .day), y: .value("已观测 Token", item.observedTokens))
+                            .foregroundStyle(.cyan)
+                    }
+                    .frame(height: 150)
+                    .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
                 }
-                .frame(height: 150)
-                .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
             }
         }
         .glassCard()
@@ -115,9 +111,12 @@ struct GovernanceView: View {
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 12) {
-                    MetricTile(title: "请求记录", value: formatCount(filteredRows.count), symbol: "arrow.left.arrow.right", tint: .indigo)
-                    MetricTile(title: "Token 合计", value: formatCount(filteredTokens), symbol: "number", tint: .purple)
+                    MetricTile(title: "记录数", value: formatCount(filteredRows.count), symbol: "arrow.left.arrow.right", tint: .indigo)
+                    MetricTile(title: "已观测 Token", value: formatCount(filteredTokens), symbol: "number", tint: .purple)
                 }
+                Text("当前筛选中 \(formatCount(filteredUnobservedTokenRecords)) 条记录未观测到 Token 用量；汇总仅包含上游明确回报值。")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 5)
+                    .accessibilityIdentifier("usage-token-observation-note")
                 HStack(spacing: 12) {
                     MetricTile(title: "成功响应", value: formatCount(successful), symbol: "checkmark.circle", tint: .green)
                     MetricTile(title: "失败响应", value: formatCount(failures), symbol: "xmark.circle", tint: failures > 0 ? .orange : .secondary)

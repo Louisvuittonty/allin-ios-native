@@ -109,13 +109,12 @@ final class GatewayStore: ObservableObject {
         }
         return models
     }
-    var totalRequests: Int { state.usage.count }
-    var totalTokens: Int { state.usage.reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) } }
     var totalRequests24h: Int { state.usage.filter { $0.time >= Date().addingTimeInterval(-86_400) }.count }
-    var totalTokens24h: Int {
+    private var usageRows24h: [UsageRecord] {
         state.usage.filter { $0.time >= Date().addingTimeInterval(-86_400) }
-                        .reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) }
     }
+    var totalObservedTokens24h: Int { UsageAggregation.observedTokenTotal(usageRows24h) }
+    var unobservedTokenRecords24h: Int { UsageAggregation.unobservedTokenRecordCount(usageRows24h) }
     var recentFailures: Int { state.usage.filter { $0.statusCode >= 400 }.count }
 
     func snapshot() -> PersistentState { state }

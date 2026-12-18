@@ -44,6 +44,8 @@ final class NavigationSmokeTests: XCTestCase {
                               "Governance should expose the local hourly records chart")
                 XCTAssertTrue(app.staticTexts["usage-hourly-empty"].exists,
                               "A fresh local ledger should show the hourly chart empty state")
+                XCTAssertTrue(app.staticTexts["usage-token-observation-note"].exists,
+                              "Governance must disclose how many filtered records lack token accounting")
             }
         }
 

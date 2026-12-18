@@ -10,7 +10,45 @@ struct HourlyUsageBucket: Identifiable, Equatable {
     var id: Int { hour }
 }
 
+struct DailyUsageBucket: Identifiable, Equatable {
+    let date: Date
+    var recordCount: Int
+    var observedTokens: Int
+    var observedTokenRecords: Int
+
+    var id: Date { date }
+}
+
 enum UsageAggregation {
+    /// Only records carrying explicit upstream token accounting contribute to totals.
+    static func observedTokenTotal(_ records: [UsageRecord]) -> Int {
+        records.reduce(0) { total, record in
+            guard record.tokenUsageObserved == true else { return total }
+            return UsageRecord.saturatedAdd(total, record.safeTokenTotal)
+        }
+    }
+
+    static func unobservedTokenRecordCount(_ records: [UsageRecord]) -> Int {
+        records.reduce(0) { count, record in
+            record.tokenUsageObserved == true ? count : saturatedIncrement(count)
+        }
+    }
+
+    static func daily(_ records: [UsageRecord], calendar: Calendar = .current) -> [DailyUsageBucket] {
+        let grouped = Dictionary(grouping: records) { calendar.startOfDay(for: $0.time) }
+        return grouped.map { day, rows in
+            DailyUsageBucket(date: day, recordCount: rows.count,
+                observedTokens: observedTokenTotal(rows),
+                observedTokenRecords: rows.filter { $0.tokenUsageObserved == true }.count)
+        }.sorted { $0.date < $1.date }
+    }
+
+    /// Exclude days with no explicit upstream token accounting; plotting zero there
+    /// would incorrectly equate unknown usage with a known zero.
+    static func observedDailyTokens(_ records: [UsageRecord], calendar: Calendar = .current) -> [DailyUsageBucket] {
+        daily(records, calendar: calendar).filter { $0.observedTokenRecords > 0 }
+    }
+
     /// Group retained local records by the user's local hour. These are records/attempts,
     /// not deduplicated requests or provider-billed usage.
     static func hourly(_ records: [UsageRecord], calendar: Calendar = .current) -> [HourlyUsageBucket] {

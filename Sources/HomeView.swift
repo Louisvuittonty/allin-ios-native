@@ -22,9 +22,11 @@ struct HomeView: View {
                     MetricTile(title: "可用模型", value: "\(store.modelCount)", symbol: "sparkles.rectangle.stack", tint: .cyan)
                 }
                 HStack(spacing: 12) {
-                    MetricTile(title: "24 小时请求", value: formatCount(store.totalRequests24h), symbol: "arrow.left.arrow.right", tint: .orange)
-                    MetricTile(title: "24 小时 Token", value: formatCount(store.totalTokens24h), symbol: "number", tint: .purple)
+                    MetricTile(title: "24 小时记录", value: formatCount(store.totalRequests24h), symbol: "arrow.left.arrow.right", tint: .orange)
+                    MetricTile(title: "24 小时已观测 Token", value: formatCount(store.totalObservedTokens24h), symbol: "number", tint: .purple)
                 }
+                Text("24 小时内有 \(formatCount(store.unobservedTokenRecords24h)) 条记录未观测到 Token 用量；汇总仅包含上游明确回报值。")
+                    .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 5)
                 if store.recentFailures > 0 {
                     Label("记录到 \(store.recentFailures) 次失败响应", systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline).foregroundStyle(.orange).glassCard()
