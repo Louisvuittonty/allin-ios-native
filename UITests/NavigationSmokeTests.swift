@@ -61,18 +61,26 @@ final class NavigationSmokeTests: XCTestCase {
         let promptToggle = app.switches["system-prompt-enabled"]
         XCTAssertTrue(promptToggle.exists)
         XCTAssertEqual(promptToggle.value as? String, "0", "A fresh install must not inject instructions")
+        // Enable while the keyboard is absent, and prove the interaction before saving.
+        promptToggle.tap()
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: promptToggle)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 5), .completed,
+                       "The visible switch must actually enable the draft before entering text")
         let promptText = app.textViews["system-prompt-text"]
         XCTAssertTrue(promptText.exists)
         promptText.tap(); promptText.typeText("ui-fixture-policy")
-        promptToggle.tap()
+        XCTAssertEqual(promptToggle.value as? String, "1", "Typing must not reset the enabled draft")
+        XCTAssertEqual(promptText.value as? String, "ui-fixture-policy")
+        capture(app, name: "07a-system-prompt-before-save")
         app.buttons["system-prompt-save"].tap()
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
         promptLink.tap()
         XCTAssertTrue(app.navigationBars["系统提示词"].waitForExistence(timeout: 5))
         XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "1")
         XCTAssertEqual(app.textViews["system-prompt-text"].value as? String, "ui-fixture-policy")
-        capture(app, name: "07a-system-prompt")
+        capture(app, name: "07b-system-prompt-reopened")
         app.switches["system-prompt-enabled"].tap()
+        XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "0", "The disabled draft must be real before saving")
         app.buttons["system-prompt-save"].tap()
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
