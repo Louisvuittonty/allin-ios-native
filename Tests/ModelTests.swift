@@ -50,6 +50,36 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(restricted.allows(model: "model-A"), "Invalid allowlists remain fail-closed")
     }
 
+    func testAccountRoutingStrategyDefaultsLegacyProviderToRotationAndOrdersObservedUsageSafely() throws {
+        let legacy = Data(#"{"id":"provider","name":"P","endpoint":"https://example.invalid/v1","models":[],"accounts":[]}"#.utf8)
+        let decoded = try JSONDecoder().decode(Provider.self, from: legacy)
+        XCTAssertNil(decoded.accountRouting, "Old providers preserve weighted rotation")
+
+        let accounts = [
+            ProviderAccount(id: "unknown", name: "Unknown", secretRef: "unknown-secret"),
+            ProviderAccount(id: "busy", name: "Busy", secretRef: "busy-secret"),
+            ProviderAccount(id: "light", name: "Light", secretRef: "light-secret")
+        ]
+        let now = Date(timeIntervalSince1970: 20_000)
+        let usage = [
+            UsageRecord(time: now.addingTimeInterval(-60), model: "m", provider: "P", statusCode: 200,
+                inputTokens: 100, outputTokens: 0, providerID: "provider", accountID: "busy", tokenUsageObserved: true),
+            UsageRecord(time: now.addingTimeInterval(-30), model: "m", provider: "P", statusCode: 200,
+                inputTokens: 0, outputTokens: 0, providerID: "provider", accountID: "light", tokenUsageObserved: true),
+            UsageRecord(time: now.addingTimeInterval(-20), model: "m", provider: "P", statusCode: 200,
+                inputTokens: 10_000, outputTokens: 0, providerID: "provider", accountID: "unknown", tokenUsageObserved: false)
+        ]
+        let usageOrder = AccountRoutingPolicy.order(accounts: accounts, providerID: "provider", strategy: .usage,
+            usage: usage, activeLoad: [:], now: now)
+        XCTAssertEqual(usageOrder.map(\.id), ["light", "busy", "unknown"],
+                       "Explicitly observed zero is preferred; unknown usage is not treated as zero")
+
+        let paceOrder = AccountRoutingPolicy.order(accounts: accounts, providerID: "provider", strategy: .pace,
+            usage: usage, activeLoad: ["busy": 2, "light": 1], now: now)
+        XCTAssertEqual(paceOrder.map(\.id), ["unknown", "light", "busy"],
+                       "Pace uses in-flight load before observed usage")
+    }
+
     func testAccountRequestWindowUsesRollingMonotonicSixtySeconds() {
         var window = AccountRequestWindow()
         XCTAssertTrue(window.reserve(limit: 1, now: 10))
@@ -444,6 +474,16 @@ final class ModelTests: XCTestCase {
         let changedConcurrencyConfiguration = concurrencyStore.observeConfiguration(enabled: true, providers: [changedConcurrency], groups: [])
         XCTAssertNotEqual(changedConcurrencyConfiguration, cappedConfiguration)
         XCTAssertNil(concurrencyStore.target(for: cappedKey, now: 2061), "Changing account concurrency cap retires old session targets")
+        var strategyStore = SessionAffinityStore()
+        var usageProvider = provider; usageProvider.accountRouting = .usage
+        let usageConfiguration = strategyStore.observeConfiguration(enabled: true, providers: [usageProvider], groups: [])
+        let strategyKey = try XCTUnwrap(strategyStore.key(headers: ["x-session-id": "strategy-change"], body: [:], protocolKind: .chat, model: "p/m"))
+        let strategyReservation = try XCTUnwrap(strategyStore.reserve(strategyKey, configuration: usageConfiguration, now: 2070, proposedTarget: { target }).0)
+        strategyStore.bind(strategyReservation, target: target, configuration: usageConfiguration, now: 2070)
+        var paceProvider = usageProvider; paceProvider.accountRouting = .pace
+        let paceConfiguration = strategyStore.observeConfiguration(enabled: true, providers: [paceProvider], groups: [])
+        XCTAssertNotEqual(paceConfiguration, usageConfiguration)
+        XCTAssertNil(strategyStore.target(for: strategyKey, now: 2071), "Changing account strategy retires old session targets")
         let pendingKey = try XCTUnwrap(store.key(headers: ["x-session-id": "pending"], body: [:], protocolKind: .chat, model: "p/m"))
         let owner = try XCTUnwrap(store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2100, proposedTarget: { target }).0)
         let joined = try XCTUnwrap(store.reserve(pendingKey, configuration: changedLimitConfiguration, now: 2101).0)

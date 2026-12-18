@@ -83,6 +83,8 @@ private struct ProviderCard: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(current.name).font(.headline)
                     Text(current.protocolKind.rawValue).font(.caption).foregroundStyle(.secondary)
+            Text("账户选路 · \((current.accountRouting ?? .rotate).rawValue)")
+                .font(.caption2).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
                 Toggle("启用供应商", isOn: Binding(get: { current.enabled }, set: { value in
@@ -196,6 +198,11 @@ struct ProviderEditorView: View {
                 Picker("协议", selection: $provider.protocolKind) {
                     ForEach(ProviderProtocol.allCases) { kind in Text(kind.rawValue).tag(kind) }
                 }
+                Picker("账户选路", selection: Binding(get: { provider.accountRouting ?? .rotate }, set: { provider.accountRouting = $0 })) {
+                    ForEach(AccountRoutingStrategy.allCases) { strategy in Text(strategy.rawValue).tag(strategy) }
+                }
+                Text((provider.accountRouting ?? .rotate).explanation)
+                    .font(.footnote).foregroundStyle(.secondary)
                 Toggle("启用供应商", isOn: $provider.enabled)
             }
             Section("账户密钥") {
@@ -300,6 +307,7 @@ struct ProviderEditorView: View {
             if provider.name != originalProvider.name { saved.name = provider.name.trimmingCharacters(in: .whitespacesAndNewlines) }
             if provider.endpoint != originalProvider.endpoint { saved.endpoint = provider.endpoint.trimmingCharacters(in: .whitespacesAndNewlines) }
             if provider.protocolKind != originalProvider.protocolKind { saved.protocolKind = provider.protocolKind }
+            if provider.accountRouting != originalProvider.accountRouting { saved.accountRouting = provider.accountRouting }
             if provider.enabled != originalProvider.enabled { saved.enabled = provider.enabled }
             if provider.models != originalProvider.models { saved.models = provider.models }
             if editedHeaders != originalProvider.defaultHeaders { saved.defaultHeaders = editedHeaders }

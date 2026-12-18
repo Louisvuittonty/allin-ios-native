@@ -221,10 +221,13 @@ private struct RoutingFingerprint: Codable {
         let protocolKind: String
         let enabled: Bool
         let models: [String]
+        let accountRouting: String?
         let accounts: [Account]
         init(_ provider: Provider) {
             id = provider.id; endpoint = provider.endpoint; protocolKind = provider.protocolKind.rawValue
-            enabled = provider.enabled; models = provider.models.sorted(); accounts = provider.accounts.map(Account.init)
+            enabled = provider.enabled; models = provider.models.sorted()
+            accountRouting = provider.accountRouting?.rawValue
+            accounts = provider.accounts.map(Account.init)
         }
     }
     struct Member: Codable {

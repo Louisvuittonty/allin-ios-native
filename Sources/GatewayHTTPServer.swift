@@ -367,6 +367,14 @@ actor GatewayRouter {
            let account = accounts.first(where: { $0.id == preferred.accountID && $0.secretRef == preferred.secretRef }) {
             return account
         }
+        let strategy = provider.accountRouting ?? .rotate
+        if strategy != .rotate {
+            let activeLoad = Dictionary(uniqueKeysWithValues: accounts.map { account in
+                (account.id, accountLoad[accountLoadKey(provider, account), default: 0])
+            })
+            return AccountRoutingPolicy.order(accounts: accounts, providerID: provider.id,
+                strategy: strategy, usage: config.state.usage, activeLoad: activeLoad).first
+        }
         let total = accounts.reduce(0) { $0 + min(100, $1.weight) }
         guard total > 0 else { return nil }
         var index = advance("account/" + provider.id, count: total)

@@ -111,6 +111,21 @@ struct ProviderAccount: Codable, Identifiable, Hashable {
     }
 }
 
+enum AccountRoutingStrategy: String, Codable, CaseIterable, Identifiable {
+    case rotate = "轮换"
+    case usage = "用量均衡"
+    case pace = "本地节奏"
+
+    var id: String { rawValue }
+    var explanation: String {
+        switch self {
+        case .rotate: return "保持现有权重轮换；不读取供应商额度。"
+        case .usage: return "优先选择近 24 小时已观测 Token 较少的账户；未知用量不当作 0。"
+        case .pace: return "优先选择本机在途请求较少、近期已观测用量较低的账户；没有供应商额度时不作额度推断。"
+        }
+    }
+}
+
 struct Provider: Codable, Identifiable, Hashable {
     var id: String = UUID().uuidString.lowercased()
     var name: String
@@ -119,6 +134,8 @@ struct Provider: Codable, Identifiable, Hashable {
     var models: [String] = []
     var enabled: Bool = true
     var accounts: [ProviderAccount] = []
+    /// `nil` preserves legacy weighted rotation for old configurations.
+    var accountRouting: AccountRoutingStrategy? = nil
     var defaultHeaders: [String: String] = [:]
 }
 
