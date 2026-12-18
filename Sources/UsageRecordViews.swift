@@ -14,6 +14,9 @@ struct UsageRecordSummary: View {
             Text(row.tokenUsageObserved == true ? "输入 \(row.inputTokens) · 输出 \(row.outputTokens)" : "Token 用量未观测")
                 .font(.caption2).foregroundStyle(.secondary)
             UsageRecordDiagnosticLabels(row: row)
+            if row.systemPromptApplied == true {
+                Text("中间件 · 系统提示词已应用").font(.caption2).foregroundStyle(.secondary)
+            }
         }
     }
 }

@@ -31,6 +31,96 @@ private final class ListenerStartupProbe {
 }
 
 final class GatewayTests: XCTestCase {
+    func testLoopbackSystemPromptAllNativeProtocolsExposeOnlyApplicationMarker() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        let routes: [(ProviderProtocol, String)] = [(.openAI, "/v1/chat/completions"), (.anthropic, "/v1/messages"), (.responses, "/v1/responses")]
+        for (kind, path) in routes {
+            var provider = makeProvider("prompt", port: upstream.port); provider.protocolKind = kind
+            var config = makeConfig([provider])
+            config.state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: "injected-fixture-policy", mode: .prepend)
+            let capture = UsageCapture()
+            let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+            let port = try XCTUnwrap(server.boundPort)
+            var body: [String: Any] = ["model": "prompt/m"]
+            if kind == .responses { body["input"] = "fixture"; body["instructions"] = "original" }
+            else {
+                body["messages"] = [["role": "user", "content": "fixture"]]
+                if kind == .anthropic { body["system"] = "original"; body["max_tokens"] = 16 }
+            }
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)" + path)), timeoutInterval: 5)
+            request.httpMethod = "POST"
+            request.setValue("Bearer fixture-gateway", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+            let (_, response) = try await session.data(for: request)
+            let http = try XCTUnwrap(response as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, 200)
+            XCTAssertEqual(http.value(forHTTPHeaderField: "X-AllIn-Middleware"), "system-prompt")
+            let sent = try XCTUnwrap(upstream.requests.last)
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: sent.body) as? [String: Any])
+            if kind == .responses { XCTAssertEqual(object["instructions"] as? String, "injected-fixture-policy\n\noriginal") }
+            else if kind == .anthropic { XCTAssertEqual(object["system"] as? String, "injected-fixture-policy\n\noriginal") }
+            else {
+                let messages = try XCTUnwrap(object["messages"] as? [[String: Any]])
+                XCTAssertEqual(messages.first?["role"] as? String, "system")
+                XCTAssertEqual(messages.first?["content"] as? String, "injected-fixture-policy")
+            }
+            XCTAssertEqual(capture.snapshot.last?.systemPromptApplied, true)
+            XCTAssertFalse(String(describing: capture.snapshot).contains("injected-fixture-policy"))
+        }
+    }
+
+    func testLoopbackSystemPromptCannotBypassContextBudgetOrPrivacyStreamingGuard() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var config = makeConfig([makeProvider("prompt-guard", port: upstream.port)])
+        config.state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: String(repeating: "instruction ", count: 100))
+        config.state.gateway.maxContextTokens = 64
+        config.state.gateway.reserveOutputTokens = 0
+        let budgetServer = try await gateway(config); defer { budgetServer.stop() }
+        let (_, budgetStatus) = try await call(try XCTUnwrap(budgetServer.boundPort), "/v1/chat/completions", body: [
+            "model": "prompt-guard/m", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(budgetStatus, 413)
+        XCTAssertEqual(upstream.requestCount, 0, "Injected instructions must count before dispatch")
+
+        config.state.gateway.maxContextTokens = 0
+        config.state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: "Contact private@example.com")
+        config.state.privacy.enabled = true
+        let privacyServer = try await gateway(config); defer { privacyServer.stop() }
+        let port = try XCTUnwrap(privacyServer.boundPort)
+        let (_, streamStatus) = try await call(port, "/v1/chat/completions", body: [
+            "model": "prompt-guard/m", "stream": true, "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(streamStatus, 422)
+        XCTAssertEqual(upstream.requestCount, 0, "Injected private content keeps the existing streaming fail-closed guard")
+        let (_, status) = try await call(port, "/v1/chat/completions", body: [
+            "model": "prompt-guard/m", "messages": [["role": "user", "content": "fixture"]]
+        ])
+        XCTAssertEqual(status, 200)
+        let sent = try XCTUnwrap(upstream.requests.last)
+        let text = String(decoding: sent.body, as: UTF8.self)
+        XCTAssertFalse(text.contains("private@example.com"), "Injected instructions must pass through privacy redaction")
+        XCTAssertTrue(text.contains("_PRIVATE"))
+    }
+
+    func testLoopbackUnsupportedSystemPromptShapeNeverDispatchesOrRecordsBody() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var config = makeConfig([makeProvider("prompt-invalid", port: upstream.port)])
+        config.state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: "private-policy-marker")
+        let capture = UsageCapture()
+        let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+        let (data, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+            "model": "prompt-invalid/m", "messages": [["role": "system", "content": 17], ["role": "user", "content": "private-body-marker"]]
+        ])
+        XCTAssertEqual(status, 422)
+        XCTAssertEqual(upstream.requestCount, 0)
+        XCTAssertTrue(capture.snapshot.isEmpty)
+        let errorText = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(errorText.contains("private-policy-marker"))
+        XCTAssertFalse(errorText.contains("private-body-marker"))
+    }
+
     func testSSECompletionMarkersAreProtocolSpecificAndHandleChunkBoundaries() {
         var chat = SSECompletionTracker(protocolKind: .chat)
         chat.consume(Data("data: {\"choices\":[]}\r\n\r\n".utf8))

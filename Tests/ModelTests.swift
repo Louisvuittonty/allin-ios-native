@@ -89,6 +89,7 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(decoded.executionState)
         XCTAssertNil(decoded.responsePhase)
         XCTAssertNil(decoded.failureKind)
+        XCTAssertNil(decoded.systemPromptApplied)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(401), .authorization)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(403), .authorization)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(429), .rateLimit)
@@ -377,12 +378,13 @@ final class ModelTests: XCTestCase {
     func testEncryptedBackupRoundTripsWithoutExposingCredentials() throws {
         var state = PersistentState()
         state.gateway.enabled = false
+        state.gateway.systemPrompt = SystemPromptPolicy(enabled: true, text: "BACKUP-PROMPT-FIXTURE", mode: .append)
         let account = ProviderAccount(id: "acct", secretRef: "secret-ref", allowedModels: ["m"], requestLimitPerMinute: 17, maxConcurrentRequests: 2)
         var provider = Provider(id: "provider", name: "Fixture", endpoint: "https://example.invalid/v1", models: ["m"], accounts: [account])
         provider.modelAliases = ["fast": "m"]
         state.providers = [provider]
         state.usage = [UsageRecord(model: "m", provider: "Fixture", statusCode: 429,
-            executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit)]
+            executionState: .responseObserved, responsePhase: .headersObserved, failureKind: .rateLimit, systemPromptApplied: true)]
         let payload = EncryptedBackupPayload(state: state, gatewayKey: "GATEWAY-KEY-DO-NOT-LEAK-0123456789", secrets: ["secret-ref": "PROVIDER-SECRET-DO-NOT-LEAK"])
         let first = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
         let second = try EncryptedBackup.seal(payload, passphrase: "correct horse battery")
@@ -390,6 +392,7 @@ final class ModelTests: XCTestCase {
         let serialized = String(decoding: first, as: UTF8.self)
         XCTAssertFalse(serialized.contains("PROVIDER-SECRET-DO-NOT-LEAK"))
         XCTAssertFalse(serialized.contains("GATEWAY-KEY-DO-NOT-LEAK"))
+        XCTAssertFalse(serialized.contains("BACKUP-PROMPT-FIXTURE"))
         let opened = try EncryptedBackup.open(first, passphrase: "correct horse battery")
         XCTAssertEqual(opened.gatewayKey, payload.gatewayKey)
         XCTAssertEqual(opened.secrets, payload.secrets)
@@ -401,6 +404,8 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(opened.state.usage.first?.executionState, .responseObserved)
         XCTAssertEqual(opened.state.usage.first?.responsePhase, .headersObserved)
         XCTAssertEqual(opened.state.usage.first?.failureKind, .rateLimit)
+        XCTAssertEqual(opened.state.usage.first?.systemPromptApplied, true)
+        XCTAssertEqual(opened.state.gateway.systemPrompt, state.gateway.systemPrompt)
         XCTAssertFalse(opened.state.gateway.enabled)
     }
 

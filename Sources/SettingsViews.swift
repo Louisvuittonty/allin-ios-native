@@ -163,6 +163,13 @@ struct SettingsView: View {
                     Label(error, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(.red)
                 }
             }
+            Section("请求中间件") {
+                NavigationLink {
+                    SystemPromptEditorView(store: store)
+                } label: {
+                    LabeledContent("全局系统提示词", value: store.state.gateway.systemPrompt?.enabled == true ? "已启用" : "关闭")
+                }.accessibilityIdentifier("settings-system-prompt")
+            }
             Section("请求限制") {
                 Stepper(value: byteLimit, in: 1...128) {
                     LabeledContent("最大请求体", value: "\(byteLimit.wrappedValue) MB")

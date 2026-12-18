@@ -14,11 +14,12 @@ struct GatewayConfig: Codable {
     var maxOutputTokens: Int = 0
     var keepRecentMessages: Int = 12
     var sessionAffinityEnabled: Bool = false
+    var systemPrompt: SystemPromptPolicy? = nil
 
     private enum CodingKeys: String, CodingKey {
         case port, enabled, maxRequestBytes, timeoutSeconds, requestsPerMinute, maxConcurrentRequests
         case allowBareModelNames, maxContextTokens, reserveOutputTokens, maxOutputTokens, keepRecentMessages
-        case sessionAffinityEnabled
+        case sessionAffinityEnabled, systemPrompt
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -35,6 +36,10 @@ struct GatewayConfig: Codable {
         maxOutputTokens = min(2_000_000, max(0, try values.decodeIfPresent(Int.self, forKey: .maxOutputTokens) ?? 0))
         keepRecentMessages = min(500, max(0, try values.decodeIfPresent(Int.self, forKey: .keepRecentMessages) ?? 12))
         sessionAffinityEnabled = try values.decodeIfPresent(Bool.self, forKey: .sessionAffinityEnabled) ?? false
+        systemPrompt = try values.decodeIfPresent(SystemPromptPolicy.self, forKey: .systemPrompt)
+        if let systemPrompt, !systemPrompt.isValid {
+            throw DecodingError.dataCorruptedError(forKey: .systemPrompt, in: values, debugDescription: "Invalid system prompt middleware configuration")
+        }
         if maxContextTokens > 0 {
             let ceiling = maxContextTokens - 1
             reserveOutputTokens = min(reserveOutputTokens, ceiling)
@@ -290,6 +295,8 @@ struct UsageRecord: Codable, Identifiable {
     var executionState: UsageExecutionState? = nil
     var responsePhase: UsageResponsePhase? = nil
     var failureKind: UsageFailureKind? = nil
+    /// An application fact only; never the configured prompt text. Nil denotes legacy records.
+    var systemPromptApplied: Bool? = nil
     var hasValidDiagnosticFacts: Bool {
         switch (executionState, responsePhase, failureKind) {
         case (nil, nil, nil):

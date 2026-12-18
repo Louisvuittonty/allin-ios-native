@@ -54,6 +54,27 @@ final class NavigationSmokeTests: XCTestCase {
         settings.tap()
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
         capture(app, name: "07-settings")
+        let promptLink = app.descendants(matching: .any)["settings-system-prompt"].firstMatch
+        XCTAssertTrue(promptLink.waitForExistence(timeout: 5))
+        promptLink.tap()
+        XCTAssertTrue(app.navigationBars["系统提示词"].waitForExistence(timeout: 5))
+        let promptToggle = app.switches["system-prompt-enabled"]
+        XCTAssertTrue(promptToggle.exists)
+        XCTAssertEqual(promptToggle.value as? String, "0", "A fresh install must not inject instructions")
+        let promptText = app.textViews["system-prompt-text"]
+        XCTAssertTrue(promptText.exists)
+        promptText.tap(); promptText.typeText("ui-fixture-policy")
+        promptToggle.tap()
+        app.buttons["system-prompt-save"].tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
+        promptLink.tap()
+        XCTAssertTrue(app.navigationBars["系统提示词"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.switches["system-prompt-enabled"].value as? String, "1")
+        XCTAssertEqual(app.textViews["system-prompt-text"].value as? String, "ui-fixture-policy")
+        capture(app, name: "07a-system-prompt")
+        app.switches["system-prompt-enabled"].tap()
+        app.buttons["system-prompt-save"].tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5))
         app.buttons["完成"].tap()
         XCTAssertTrue(app.navigationBars["隐私"].waitForExistence(timeout: 5))
     }

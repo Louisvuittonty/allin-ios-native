@@ -473,16 +473,19 @@ actor GatewayRouter {
     private func inference(_ request: IncomingRequest, inbound: GatewayProtocol, config: GatewayRuntimeConfig,
                            port: UInt16, cors: [String: String], writer: GatewayResponseWriter,
                            record: @escaping (UsageRecord) async -> Void) async throws {
-        let budget = try ContextBudget.apply(request.body, protocolKind: inbound, config: config.state.gateway)
+        let middleware = try SystemPromptMiddleware.apply(request.body, protocolKind: inbound, config: config.state.gateway)
+        let budget = try ContextBudget.apply(middleware.body, protocolKind: inbound, config: config.state.gateway)
         let document = try GatewayJSONDocument(budget.body)
         let model = document.object["model"] as! String
         let streaming = try ProtocolBridge.stream(document.object)
         var responseHeaders = cors.merging(budget.responseHeaders) { _, newValue in newValue }
-        if cors["Access-Control-Allow-Origin"] != nil, config.state.gateway.maxContextTokens > 0 {
-            responseHeaders["Access-Control-Expose-Headers"] = "X-AllIn-Context-Estimate, X-AllIn-Context-Dropped, X-AllIn-Context-Trimmed"
+        responseHeaders.merge(middleware.responseHeaders) { _, newValue in newValue }
+        let exposedHeaders = Array(budget.responseHeaders.keys) + Array(middleware.responseHeaders.keys)
+        if cors["Access-Control-Allow-Origin"] != nil, !exposedHeaders.isEmpty {
+            responseHeaders["Access-Control-Expose-Headers"] = exposedHeaders.sorted().joined(separator: ", ")
         }
         let affinityConfiguration = sessionAffinity.observeConfiguration(enabled: config.state.gateway.sessionAffinityEnabled,
-            providers: config.state.providers, groups: config.state.groups)
+            providers: config.state.providers, groups: config.state.groups, systemPrompt: config.state.gateway.systemPrompt)
         let affinityKey = config.state.gateway.sessionAffinityEnabled
             ? sessionAffinity.key(headers: request.headers, body: document.object, protocolKind: inbound, model: model) : nil
         var preferredTarget = sessionAffinity.target(for: affinityKey, now: ProcessInfo.processInfo.systemUptime)
@@ -600,7 +603,7 @@ actor GatewayRouter {
                         attemptNumber: index + 1, providerID: candidate.provider.id, accountID: account.id,
                         accountCredentialRef: account.secretRef, tokenUsageObserved: false, streamCompleted: false,
                         executionState: .responseObserved, responsePhase: .headersObserved,
-                        failureKind: UsageFailureKind.classifyHTTPStatus(outcome.status)))
+                        failureKind: UsageFailureKind.classifyHTTPStatus(outcome.status), systemPromptApplied: middleware.applied))
                     continue // Only explicit auth/rate rejection; never 5xx or an unknown network outcome.
                 }
                 let tokens = Self.usage(outcome.body)
@@ -617,7 +620,8 @@ actor GatewayRouter {
                     streamCompleted: streaming ? outcome.streamCompleted : nil,
                     timeToFirstByteMs: outcome.timeToFirstByteMs,
                     executionState: .responseObserved, responsePhase: outcome.responsePhase,
-                    failureKind: (200..<300).contains(outcome.status) ? nil : UsageFailureKind.classifyHTTPStatus(outcome.status)))
+                    failureKind: (200..<300).contains(outcome.status) ? nil : UsageFailureKind.classifyHTTPStatus(outcome.status),
+                    systemPromptApplied: middleware.applied))
                 if !(200..<300).contains(outcome.status) {
                     let status = (300..<400).contains(outcome.status) ? 502 : outcome.status
                     try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: responseHeaders)
@@ -630,7 +634,8 @@ actor GatewayRouter {
                     providerID: candidate.provider.id, accountID: account.id, accountCredentialRef: account.secretRef,
                     tokenUsageObserved: false, streamCompleted: streaming ? false : nil,
                     timeToFirstByteMs: nil, executionState: .unknownAfterDispatch, responsePhase: .unknown,
-                    failureKind: Task.isCancelled ? .cancelled : .transportOrProtocol))
+                    failureKind: Task.isCancelled ? .cancelled : .transportOrProtocol,
+                    systemPromptApplied: middleware.applied))
                 // Crossing this boundary means a request may have executed, even if no headers arrived.
                 // Do not classify DNS, connection resets, timeouts or 5xx as permission to replay.
                 if Task.isCancelled { throw CancellationError() }

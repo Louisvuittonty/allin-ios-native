@@ -96,9 +96,10 @@ struct SessionAffinityStore {
     }
 
     /// Changes to routable identities/availability invalidate every old preference.
-    mutating func observeConfiguration(enabled: Bool, providers: [Provider], groups: [RouteGroup]) -> Data {
+    mutating func observeConfiguration(enabled: Bool, providers: [Provider], groups: [RouteGroup],
+                                       systemPrompt: SystemPromptPolicy? = nil) -> Data {
         let snapshot = RoutingFingerprint(enabled: enabled, providers: providers.map { RoutingFingerprint.ProviderFingerprint($0) },
-                                         groups: groups.map { RoutingFingerprint.Group($0) })
+                                         groups: groups.map { RoutingFingerprint.Group($0) }, systemPrompt: systemPrompt)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(snapshot) else {
@@ -249,4 +250,5 @@ private struct RoutingFingerprint: Codable {
     let enabled: Bool
     let providers: [ProviderFingerprint]
     let groups: [Group]
+    let systemPrompt: SystemPromptPolicy?
 }
