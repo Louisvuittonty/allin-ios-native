@@ -10,9 +10,15 @@ CI run `49987830689` passed Xcode 27.1 Simulator build, **61 unit tests**, six-p
 
 Still missing or incomplete versus Android: provider-specific OAuth/device sessions, refresh and vendor service adapters; WorkBuddy tasks, check-in and quota; Codex/Copilot native compatibility; full Responses/streaming tool-image-reasoning fidelity; image/audio/video; complete model capability/governance parity; and guaranteed background service. Account affinity is an optional process-local subset, not full Android vendor session state. **No IPA has been produced or approved.** See [`PARITY.md`](PARITY.md). No real subscription, paid API, live provider login, or physical device has been verified.
 
-Latest published code snapshot `93c682c12d3258355bb2204221d7facad6363c80` passed CI `50228648082`: **92 unit tests**, six-page iOS 27 UI smoke, Simulator build, and unsigned device-target build. In addition to account model allowlists, health/cooldown, rolling RPM and concurrency caps, provider accounts now support `rotate` (legacy default), `usage` and local `pace` ordering. These strategies use only explicit recent Token observations and in-flight request counts; they do **not** infer missing supplier quota. The 24-hour usage chart distinguishes observed from unknown Tokens. No IPA/archive or live physical-device/provider verification was performed.
+Latest verified code snapshot `33d682857e27e7ccaf7d972e40f784603fc2404a` passed CI `50249770951`: **96 unit tests**, six-page iOS 27 UI smoke, Simulator build, and unsigned device-target build. This includes credential-bounded account controls and local `rotate`/`usage`/`pace` ordering, provider-scoped public model aliases, and bounded request execution/response/failure diagnostics in usage details, CSV and encrypted backups. Alias routing checks entitlements against the resolved upstream model; unknown execution is not retried or presented as confirmed billing. No IPA/archive or live physical-device/provider verification was performed.
 
 The UI deliberately does not expose fake sign-in or reward-claim buttons. A generic API Key entry is not equivalent to the Android provider OAuth integrations.
+
+## Model aliases and diagnostic limits
+
+In the provider editor, model aliases are a JSON object such as `{"fast":"actual-model-id"}`. The target must be in that provider's selected models. The default public name is `provider-id/fast`; route-group members can resolve aliases, and bare aliases follow the existing opt-in bare-model setting. At most 128 aliases are allowed per provider, with no alias chains, slashes or shadowing of real model IDs. Account model allowlists always apply to the target, not the alias. Changing mappings invalidates old session affinity. This is not global middleware or model capability discovery.
+
+Usage diagnostics record only finite states: observed response versus unknown-after-dispatch, response phase, and a coarse failure kind. They do not contain request/response bodies, upstream error text or credentials. A completed response is not proof of billing or final client receipt; old rows without diagnostic fields remain readable. Unknown transport outcomes retain the existing no-replay behavior.
 
 ## iOS runtime boundary
 
