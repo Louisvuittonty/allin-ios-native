@@ -627,8 +627,8 @@ actor GatewayRouter {
             defer { release(account: activeAccountLoadKey, provider: candidate.provider.id) }
             do {
                 let outcome: Outcome
-                if candidate.provider.serviceKind == .githubCopilot, !streaming, let copilotDispatcher {
-                    outcome = try await forwardCopilot(urlRequest, dispatcher: copilotDispatcher,
+                if candidate.provider.serviceKind == .githubCopilot, let copilotDispatcher {
+                    outcome = try await forwardCopilot(urlRequest, dispatcher: copilotDispatcher, streaming: streaming,
                         inbound: inbound, outbound: outbound, privacy: privacy, cors: responseHeaders, writer: writer)
                 } else {
                     outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
@@ -743,7 +743,7 @@ actor GatewayRouter {
     }
     private func forwardCopilot(_ request: URLRequest,
                                 dispatcher: @Sendable (URLRequest) async throws -> CopilotDispatchReply,
-                                inbound: GatewayProtocol, outbound: GatewayProtocol,
+                                streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
                                 privacy: PrivacySession, cors: [String: String],
                                 writer: GatewayResponseWriter) async throws -> Outcome {
         let reply = try await dispatcher(request)
@@ -753,6 +753,20 @@ actor GatewayRouter {
         guard (200..<300).contains(reply.status) else {
             return Outcome(status: reply.status, body: Data(), timeToFirstByteMs: nil,
                            streamCompleted: nil, responsePhase: .headersObserved)
+        }
+        if streaming {
+            let type = reply.contentType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard type == "text/event-stream", reply.body.count <= HTTPParser.hardBodyLimit else {
+                throw GatewayFailure(502, "Copilot returned an unsupported event stream")
+            }
+            var tracker = SSECompletionTracker(protocolKind: outbound)
+            tracker.consume(reply.body)
+            try await writer.head(status: reply.status, type: "text/event-stream", headers: cors, length: nil)
+            try await writer.body(reply.body)
+            guard tracker.completed else { throw GatewayFailure(502, "Copilot stream ended without a completion event") }
+            try await writer.finish()
+            return Outcome(status: reply.status, body: Data(), timeToFirstByteMs: nil,
+                           streamCompleted: true, responsePhase: .responseCompleted)
         }
         let type = reply.contentType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard type == "application/json" || (type.hasPrefix("application/") && type.hasSuffix("+json")),
