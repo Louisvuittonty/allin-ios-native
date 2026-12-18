@@ -35,6 +35,72 @@ struct GovernanceView: View {
     private var failures: Int { filteredRows.filter { $0.statusCode >= 400 }.count }
     private var filteredTokens: Int { filteredRows.reduce(0) { UsageRecord.saturatedAdd($0, $1.safeTokenTotal) } }
 
+    private var hourlyChart: some View {
+        Chart(UsageAggregation.hourly(filteredRows)) { bucket in
+            BarMark(x: .value("本地小时", bucket.hour), y: .value("记录", bucket.recordCount))
+                .foregroundStyle(bucket.failureCount > 0 ? .orange.gradient : .indigo.gradient)
+                .cornerRadius(3)
+        }
+        .frame(height: 155)
+        .chartXScale(domain: 0...23)
+        .chartXAxis {
+            AxisMarks(values: [0, 6, 12, 18, 23]) { value in
+                AxisGridLine(); AxisTick()
+                AxisValueLabel {
+                    if let hour = value.as(Int.self) { Text(String(format: "%02d:00", hour)) }
+                }
+            }
+        }
+        .chartYAxis { AxisMarks(position: .leading) }
+        .accessibilityLabel("24 小时请求记录分布（本机时区）")
+        .accessibilityIdentifier("usage-hourly-records-chart")
+    }
+
+    private var hourlyUsageCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeading(title: "24 小时请求记录分布", subtitle: "按本机时区汇总当前筛选的记录与路由尝试；不代表独立请求或账单")
+            hourlyChart
+            if filteredRows.isEmpty {
+                Text("当前筛选条件下暂无记录；24 个小时桶均为 0。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("usage-hourly-empty")
+            } else {
+                Text("橙色表示该小时包含失败记录。明细含路由尝试，Token 只统计上游明确回报的记录；未观测用量不会当作 0 Token。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .glassCard()
+    }
+
+    private var dailyUsageCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeading(title: "每日请求记录", subtitle: "按本机时区汇总筛选范围内的请求与路由尝试")
+            if daily.isEmpty {
+                Text("暂无用量记录；产生请求后图表会在这里显示。")
+                    .font(.subheadline).foregroundStyle(.secondary).frame(height: 90, alignment: .center)
+            } else {
+                Chart(daily) { item in
+                    BarMark(x: .value("日期", item.date, unit: .day), y: .value("请求", item.requests))
+                        .foregroundStyle(.indigo.gradient).cornerRadius(5)
+                }
+                .frame(height: 190)
+                .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
+                .chartYAxis { AxisMarks(position: .leading) }
+                Divider()
+                Text("累计 Token 趋势").font(.subheadline.weight(.medium))
+                Chart(daily) { item in
+                    LineMark(x: .value("日期", item.date, unit: .day), y: .value("Token", item.tokens))
+                        .foregroundStyle(.cyan).interpolationMethod(.catmullRom)
+                    PointMark(x: .value("日期", item.date, unit: .day), y: .value("Token", item.tokens))
+                        .foregroundStyle(.cyan)
+                }
+                .frame(height: 150)
+                .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
+            }
+        }
+        .glassCard()
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 17) {
@@ -56,57 +122,8 @@ struct GovernanceView: View {
                     MetricTile(title: "成功响应", value: formatCount(successful), symbol: "checkmark.circle", tint: .green)
                     MetricTile(title: "失败响应", value: formatCount(failures), symbol: "xmark.circle", tint: failures > 0 ? .orange : .secondary)
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    SectionHeading(title: "24 小时请求记录分布", subtitle: "按本机时区汇总当前筛选的记录与路由尝试；不代表独立请求或账单")
-                    Chart(UsageAggregation.hourly(filteredRows)) { bucket in
-                        BarMark(x: .value("本地小时", bucket.hour), y: .value("记录", bucket.recordCount))
-                            .foregroundStyle(bucket.failureCount > 0 ? .orange.gradient : .indigo.gradient)
-                            .cornerRadius(3)
-                    }
-                    .frame(height: 155)
-                    .chartXScale(domain: 0...23)
-                    .chartXAxis {
-                        AxisMarks(values: [0, 6, 12, 18, 23]) { value in
-                            AxisGridLine(); AxisTick()
-                            AxisValueLabel {
-                                if let hour = value.as(Int.self) { Text(String(format: "%02d:00", hour)) }
-                            }
-                        }
-                    }
-                    .chartYAxis { AxisMarks(position: .leading) }
-                    .accessibilityLabel("24 小时请求记录分布（本机时区）")
-                    .accessibilityIdentifier("usage-hourly-records-chart")
-                    if filteredRows.isEmpty {
-                        Text("当前筛选条件下暂无记录；24 个小时桶均为 0。")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .accessibilityIdentifier("usage-hourly-empty")
-                    } else {
-                        Text("橙色表示该小时包含失败记录。明细含路由尝试，Token 只统计上游明确回报的记录；未观测用量不会当作 0 Token。")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Divider()
-                    SectionHeading(title: "每日请求记录", subtitle: "按本机时区汇总筛选范围内的请求与路由尝试")
-                    if daily.isEmpty {
-                        Text("暂无用量记录；产生请求后图表会在这里显示。")
-                            .font(.subheadline).foregroundStyle(.secondary).frame(height: 90, alignment: .center)
-                    } else {
-                        Chart(daily) { item in
-                            BarMark(x: .value("日期", item.date, unit: .day), y: .value("请求", item.requests))
-                                .foregroundStyle(.indigo.gradient).cornerRadius(5)
-                        }
-                        .frame(height: 190)
-                        .chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
-                        .chartYAxis { AxisMarks(position: .leading) }
-                        Divider()
-                        Text("累计 Token 趋势").font(.subheadline.weight(.medium))
-                        Chart(daily) { item in
-                            LineMark(x: .value("日期", item.date, unit: .day), y: .value("Token", item.tokens))
-                                .foregroundStyle(.cyan).interpolationMethod(.catmullRom)
-                            PointMark(x: .value("日期", item.date, unit: .day), y: .value("Token", item.tokens))
-                                .foregroundStyle(.cyan)
-                        }.frame(height: 150).chartXAxis { AxisMarks(values: .automatic(desiredCount: 5)) }
-                    }
-                }.glassCard()
+                hourlyUsageCard
+                dailyUsageCard
 
                 VStack(alignment: .leading, spacing: 10) {
                     SectionHeading(title: "请求明细", subtitle: "最多显示最新 50 条；不会记录提示词或 API Key")
