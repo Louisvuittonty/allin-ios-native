@@ -5,7 +5,7 @@
 | Code snapshot | Unit tests | Other checks |
 |---|---:|---|
 | `main` · `9dd4680` · [CI 50297023158](https://github.com/Louisvuittonty/allin-ios-native/actions/runs/50297023158) | 132 passed | Simulator, six-page/settings UI smoke, unsigned device build |
-| `feature/copilot-device-auth` · `edc0e86` · [CI 50505105743](https://github.com/Louisvuittonty/allin-ios-native/actions/runs/50505105743) | 244 passed | Simulator, six-page/settings UI smoke, unsigned device build |
+| `feature/copilot-device-auth` · `403053e` · [CI 50515173758](https://github.com/Louisvuittonty/allin-ios-native/actions/runs/50515173758) | 247 passed | Simulator, six-page/settings UI smoke, unsigned device build |
 
 The unmerged Copilot branch includes device authorization, Keychain storage for the GitHub credential, short-lived token exchange, read-only model listing, native text Chat, and Chat SSE with a required `[DONE]` marker. Unknown or incomplete inference outcomes do not trigger fallback replay.
 
