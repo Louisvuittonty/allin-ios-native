@@ -14,6 +14,20 @@ final class GatewayStore: ObservableObject {
     private var stateDecodeFailed = false
     private var restoreRecoveryBlocked = false
 
+    // Shared across card recreation and windows, deliberately outside PersistentState.
+    let allowanceChecks = CopilotAllowanceChecks(
+        read: { SecretStore.shared.read("provider-secret-\($0)") },
+        fetch: { credential in try await CopilotAPI().allowance(githubToken: credential.githubToken) }
+    )
+
+    var allowanceChecksAvailable: Bool { !persistenceBlocked && !restoreRecoveryBlocked }
+
+    func checkCopilotAllowance(_ target: CopilotAllowanceTarget) async {
+        await allowanceChecks.refresh(target) {
+            self.allowanceChecksAvailable ? self.state.providers : []
+        }
+    }
+
     init() {
         try? FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
         let restoreRecovered = Self.recoverInterruptedRestore()
@@ -216,6 +230,7 @@ final class GatewayStore: ObservableObject {
             throw BackupError.rollbackFailed
         }
         state = restored
+        allowanceChecks.reconcile(with: restored.providers)
         gatewayKey = payload.gatewayKey
         persistenceBlocked = false
         restoreRecoveryBlocked = false
@@ -224,6 +239,7 @@ final class GatewayStore: ObservableObject {
     }
 
     private func lockRestore() {
+        allowanceChecks.reconcile(with: [])
         listenerGeneration = UUID()
         server?.stop(); server = nil; isRunning = false
         state.gateway.enabled = false
@@ -513,6 +529,7 @@ final class GatewayStore: ObservableObject {
             if durable != encoded { throw originalError }
         }
         state = next
+        allowanceChecks.reconcile(with: next.providers)
         appendLog("已保存供应商：\(incoming.name)")
     }
 
@@ -525,6 +542,7 @@ final class GatewayStore: ObservableObject {
             let encoded = try JSONEncoder.allIn.encode(next)
             try encoded.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
             state = next
+            allowanceChecks.reconcile(with: next.providers)
             provider.accounts.forEach { _ = SecretStore.shared.delete("provider-secret-\($0.secretRef)") }
         } catch { lastServerError = "供应商删除失败：\(error.localizedDescription)" }
     }
