@@ -174,6 +174,11 @@ struct SettingsView: View {
                 } label: {
                     LabeledContent("请求参数覆写", value: store.state.gateway.parameterOverrides?.enabled == true ? "已启用" : "关闭")
                 }.accessibilityIdentifier("settings-parameter-overrides")
+                NavigationLink {
+                    WordGuardEditorView(store: store)
+                } label: {
+                    LabeledContent("关键词防护", value: store.state.gateway.wordGuard?.enabled == true ? "已启用" : "关闭")
+                }.accessibilityIdentifier("settings-word-guard")
             }
             Section("请求限制") {
                 Stepper(value: byteLimit, in: 1...128) {

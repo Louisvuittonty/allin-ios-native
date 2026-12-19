@@ -16,11 +16,12 @@ struct GatewayConfig: Codable {
     var sessionAffinityEnabled: Bool = false
     var systemPrompt: SystemPromptPolicy? = nil
     var parameterOverrides: ParameterOverridePolicy? = nil
+    var wordGuard: WordGuardPolicy? = nil
 
     private enum CodingKeys: String, CodingKey {
         case port, enabled, maxRequestBytes, timeoutSeconds, requestsPerMinute, maxConcurrentRequests
         case allowBareModelNames, maxContextTokens, reserveOutputTokens, maxOutputTokens, keepRecentMessages
-        case sessionAffinityEnabled, systemPrompt, parameterOverrides
+        case sessionAffinityEnabled, systemPrompt, parameterOverrides, wordGuard
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -44,6 +45,10 @@ struct GatewayConfig: Codable {
         parameterOverrides = try values.decodeIfPresent(ParameterOverridePolicy.self, forKey: .parameterOverrides)
         if let parameterOverrides, !parameterOverrides.isValid {
             throw DecodingError.dataCorruptedError(forKey: .parameterOverrides, in: values, debugDescription: "Invalid parameter override configuration")
+        }
+        wordGuard = try values.decodeIfPresent(WordGuardPolicy.self, forKey: .wordGuard)
+        if let wordGuard, !wordGuard.isValid {
+            throw DecodingError.dataCorruptedError(forKey: .wordGuard, in: values, debugDescription: "Invalid word guard configuration")
         }
         if maxContextTokens > 0 {
             let ceiling = maxContextTokens - 1
@@ -329,6 +334,7 @@ struct UsageRecord: Codable, Identifiable {
     /// An application fact only; never the configured prompt text. Nil denotes legacy records.
     var systemPromptApplied: Bool? = nil
     var parameterOverrideApplied: Bool? = nil
+    var wordGuardApplied: Bool? = nil
     /// Responses API generation terminal; nil preserves legacy/non-Responses records.
     var responseTerminal: UsageResponseTerminal? = nil
     var hasValidDiagnosticFacts: Bool {

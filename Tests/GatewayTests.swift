@@ -31,6 +31,51 @@ private final class ListenerStartupProbe {
 }
 
 final class GatewayTests: XCTestCase {
+    func testLoopbackWordGuardMasksTextAcrossNativeProtocols() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        let routes: [(ProviderProtocol, String, [String: Any])] = [
+            (.openAI, "/v1/chat/completions", ["messages": [["role": "user", "content": "my Secret value"]]]),
+            (.anthropic, "/v1/messages", ["max_tokens": 16, "messages": [["role": "user", "content": "my Secret value"]]]),
+            (.responses, "/v1/responses", ["input": "my Secret value"])
+        ]
+        for (kind, path, extra) in routes {
+            var provider = makeProvider("word-guard-\(kind)", port: upstream.port); provider.protocolKind = kind
+            var config = makeConfig([provider])
+            config.state.gateway.wordGuard = WordGuardPolicy(enabled: true, mode: .mask,
+                words: ["secret"], patterns: [], maskWith: "[masked]")
+            let capture = UsageCapture()
+            let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+            var body = extra; body["model"] = "word-guard-\(kind)/m"
+            var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(server.boundPort!)\(path)")), timeoutInterval: 5)
+            request.httpMethod = "POST"; request.setValue("Bearer fixture-gateway", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+            let (_, response) = try await session.data(for: request)
+            let http = try XCTUnwrap(response as? HTTPURLResponse)
+            XCTAssertEqual(http.statusCode, 200)
+            XCTAssertEqual(http.value(forHTTPHeaderField: "X-AllIn-Middleware"), "word-guard")
+            let sent = try XCTUnwrap(upstream.requests.last)
+            let raw = String(decoding: sent.body, as: UTF8.self)
+            XCTAssertTrue(raw.contains("[masked]")); XCTAssertFalse(raw.localizedCaseInsensitiveContains("secret"))
+            XCTAssertEqual(capture.snapshot.last?.wordGuardApplied, true)
+        }
+    }
+
+    func testLoopbackWordGuardBlockRejectsBeforeDispatch() async throws {
+        let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
+        var config = makeConfig([makeProvider("word-block", port: upstream.port)])
+        config.state.gateway.wordGuard = WordGuardPolicy(enabled: true, mode: .block,
+            words: ["forbidden"], patterns: [], maskWith: "***")
+        let capture = UsageCapture()
+        let server = try await gateway(config) { capture.append($0) }; defer { server.stop() }
+        let (data, status) = try await call(try XCTUnwrap(server.boundPort), "/v1/chat/completions", body: [
+            "model": "word-block/m", "messages": [["role": "user", "content": "forbidden text"]]
+        ])
+        XCTAssertEqual(status, 422); XCTAssertEqual(upstream.requestCount, 0); XCTAssertTrue(capture.snapshot.isEmpty)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("forbidden"))
+    }
+
     func testLoopbackParameterOverridesRunBeforeCapsAndPrivacyForAllProtocols() async throws {
         let upstream = try LoopbackUpstream(mode: .json); try await upstream.start(); defer { upstream.stop() }
         let cases: [(ProviderProtocol, ParameterProtocol, String, String)] = [

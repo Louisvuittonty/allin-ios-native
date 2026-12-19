@@ -285,7 +285,8 @@ final class GatewayStore: ObservableObject {
               state.gateway.maxContextTokens == 0 || max(state.gateway.reserveOutputTokens, state.gateway.maxOutputTokens) < state.gateway.maxContextTokens,
               (0...500).contains(state.gateway.keepRecentMessages),
               state.gateway.systemPrompt?.isValid ?? true,
-              state.gateway.parameterOverrides?.isValid ?? true else { throw BackupError.malformed }
+              state.gateway.parameterOverrides?.isValid ?? true,
+              state.gateway.wordGuard?.isValid ?? true else { throw BackupError.malformed }
         let reservedHeaders: Set<String> = ["authorization", "x-api-key", "anthropic-version", "anthropic-beta", "proxy-authorization", "cookie", "set-cookie", "host", "content-type", "accept", "origin", "referer", "forwarded", "transfer-encoding", "content-length"]
         let providerIDs = state.providers.map(\.id)
         guard Set(providerIDs).count == providerIDs.count,
@@ -685,6 +686,25 @@ final class GatewayStore: ObservableObject {
         state = next
     }
 
+    func commitWordGuard(_ policy: WordGuardPolicy) throws {
+        guard !persistenceBlocked, !restoreRecoveryBlocked else { throw RestoreTransactionError.blocked }
+        guard policy.isValid else { throw GatewayFailure(422, "关键词防护配置无效，未保存。") }
+        var next = state
+        next.gateway.wordGuard = !policy.enabled && policy.words.isEmpty && policy.patterns.isEmpty ? nil : policy
+        let encoded = try JSONEncoder.allIn.encode(next)
+        do {
+            try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
+            try encoded.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
+        } catch {
+            let originalError = error
+            let durable: Data?
+            do { durable = try GatewayRestoreIO().readFile(RestoreTransaction.stateFile) }
+            catch { lockRestore(); throw RestoreTransactionError.blocked }
+            if durable != encoded { throw originalError }
+        }
+        state = next
+    }
+
     func updatePrivacy(_ update: (inout PrivacySettings) -> Void) {
         update(&state.privacy); persist()
     }
@@ -720,7 +740,7 @@ final class GatewayStore: ObservableObject {
     func exportCSV() -> URL? { exportCSV(records: state.usage) }
 
     func exportCSV(records: [UsageRecord]) -> URL? {
-        let rows = ["time,provider,model,status,input_tokens,output_tokens,duration_ms,attempt,token_usage_observed,ttft_ms,stream_completed,execution_state,response_phase,failure_kind,system_prompt_applied,parameter_override_applied,note,response_terminal"] + records.map {
+        let rows = ["time,provider,model,status,input_tokens,output_tokens,duration_ms,attempt,token_usage_observed,ttft_ms,stream_completed,execution_state,response_phase,failure_kind,system_prompt_applied,parameter_override_applied,word_guard_applied,note,response_terminal"] + records.map {
             let date = ISO8601DateFormatter().string(from: $0.time)
             let attempt = $0.attemptNumber.map { String($0) } ?? ""
             let observed = $0.tokenUsageObserved.map { $0 ? "true" : "false" } ?? ""
@@ -731,8 +751,9 @@ final class GatewayStore: ObservableObject {
             let failure = $0.failureKind?.rawValue ?? ""
             let promptApplied = $0.systemPromptApplied.map { $0 ? "true" : "false" } ?? ""
             let parametersApplied = $0.parameterOverrideApplied.map { $0 ? "true" : "false" } ?? ""
+            let wordGuardApplied = $0.wordGuardApplied.map { $0 ? "true" : "false" } ?? ""
             let responseTerminal = $0.responseTerminal?.rawValue ?? ""
-            return [date, $0.provider, $0.model, "\($0.statusCode)", "\($0.inputTokens)", "\($0.outputTokens)", "\($0.durationMs)", attempt, observed, ttft, stream, execution, phase, failure, promptApplied, parametersApplied, $0.note, responseTerminal]
+            return [date, $0.provider, $0.model, "\($0.statusCode)", "\($0.inputTokens)", "\($0.outputTokens)", "\($0.durationMs)", attempt, observed, ttft, stream, execution, phase, failure, promptApplied, parametersApplied, wordGuardApplied, $0.note, responseTerminal]
                 .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: ",")
         }
         let url = LocalPaths.support.appendingPathComponent("allin-usage-\(UUID().uuidString).csv")

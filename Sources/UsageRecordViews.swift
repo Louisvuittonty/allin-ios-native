@@ -20,6 +20,9 @@ struct UsageRecordSummary: View {
             if row.parameterOverrideApplied == true {
                 Text("中间件 · 生成参数已改写").font(.caption2).foregroundStyle(.secondary)
             }
+            if row.wordGuardApplied == true {
+                Text("中间件 · 关键词已打码").font(.caption2).foregroundStyle(.secondary)
+            }
         }
     }
 }
