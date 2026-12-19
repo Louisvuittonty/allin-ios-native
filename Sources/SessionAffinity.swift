@@ -99,10 +99,11 @@ struct SessionAffinityStore {
     mutating func observeConfiguration(enabled: Bool, providers: [Provider], groups: [RouteGroup],
                                        systemPrompt: SystemPromptPolicy? = nil,
                                        parameterOverrides: ParameterOverridePolicy? = nil,
-                                       wordGuard: WordGuardPolicy? = nil) -> Data {
+                                       wordGuard: WordGuardPolicy? = nil,
+                                       networkPolicy: GatewayNetworkPolicy? = nil) -> Data {
         let snapshot = RoutingFingerprint(enabled: enabled, providers: providers.map { RoutingFingerprint.ProviderFingerprint($0) },
                                          groups: groups.map { RoutingFingerprint.Group($0) }, systemPrompt: systemPrompt,
-                                         parameterOverrides: parameterOverrides, wordGuard: wordGuard)
+                                         parameterOverrides: parameterOverrides, wordGuard: wordGuard, networkPolicy: networkPolicy)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(snapshot) else {
@@ -260,4 +261,5 @@ private struct RoutingFingerprint: Codable {
     let systemPrompt: SystemPromptPolicy?
     let parameterOverrides: ParameterOverridePolicy?
     let wordGuard: WordGuardPolicy?
+    let networkPolicy: GatewayNetworkPolicy?
 }

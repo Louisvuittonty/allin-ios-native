@@ -17,11 +17,13 @@ struct GatewayConfig: Codable {
     var systemPrompt: SystemPromptPolicy? = nil
     var parameterOverrides: ParameterOverridePolicy? = nil
     var wordGuard: WordGuardPolicy? = nil
+    /// nil preserves the pre-policy direct connection behavior.
+    var networkPolicy: GatewayNetworkPolicy? = nil
 
     private enum CodingKeys: String, CodingKey {
         case port, enabled, maxRequestBytes, timeoutSeconds, requestsPerMinute, maxConcurrentRequests
         case allowBareModelNames, maxContextTokens, reserveOutputTokens, maxOutputTokens, keepRecentMessages
-        case sessionAffinityEnabled, systemPrompt, parameterOverrides, wordGuard
+        case sessionAffinityEnabled, systemPrompt, parameterOverrides, wordGuard, networkPolicy
     }
     init() {}
     init(from decoder: Decoder) throws {
@@ -49,6 +51,10 @@ struct GatewayConfig: Codable {
         wordGuard = try values.decodeIfPresent(WordGuardPolicy.self, forKey: .wordGuard)
         if let wordGuard, !wordGuard.isValid {
             throw DecodingError.dataCorruptedError(forKey: .wordGuard, in: values, debugDescription: "Invalid word guard configuration")
+        }
+        networkPolicy = try values.decodeIfPresent(GatewayNetworkPolicy.self, forKey: .networkPolicy)
+        if let networkPolicy, !networkPolicy.isValid {
+            throw DecodingError.dataCorruptedError(forKey: .networkPolicy, in: values, debugDescription: "Invalid network policy configuration")
         }
         if maxContextTokens > 0 {
             let ceiling = maxContextTokens - 1

@@ -286,7 +286,12 @@ final class GatewayStore: ObservableObject {
               (0...500).contains(state.gateway.keepRecentMessages),
               state.gateway.systemPrompt?.isValid ?? true,
               state.gateway.parameterOverrides?.isValid ?? true,
-              state.gateway.wordGuard?.isValid ?? true else { throw BackupError.malformed }
+              state.gateway.wordGuard?.isValid ?? true,
+              state.gateway.networkPolicy?.isValid ?? true else { throw BackupError.malformed }
+        if let network = state.gateway.networkPolicy {
+            do { try network.validate(ownPort: UInt16(state.gateway.port)) }
+            catch { throw BackupError.malformed }
+        }
         let reservedHeaders: Set<String> = ["authorization", "x-api-key", "anthropic-version", "anthropic-beta", "proxy-authorization", "cookie", "set-cookie", "host", "content-type", "accept", "origin", "referer", "forwarded", "transfer-encoding", "content-length"]
         let providerIDs = state.providers.map(\.id)
         guard Set(providerIDs).count == providerIDs.count,
@@ -414,6 +419,8 @@ final class GatewayStore: ObservableObject {
 
     func setPort(_ port: Int) {
         let valid = max(1024, min(65535, port))
+        do { try (state.gateway.networkPolicy ?? GatewayNetworkPolicy()).validate(ownPort: UInt16(valid)) }
+        catch { lastServerError = "网关端口不能与代理端口相同。"; return }
         let wasRunning = isRunning
         if wasRunning { stop() }
         state.gateway.port = valid
@@ -691,6 +698,26 @@ final class GatewayStore: ObservableObject {
         guard policy.isValid else { throw GatewayFailure(422, "关键词防护配置无效，未保存。") }
         var next = state
         next.gateway.wordGuard = !policy.enabled && policy.words.isEmpty && policy.patterns.isEmpty ? nil : policy
+        let encoded = try JSONEncoder.allIn.encode(next)
+        do {
+            try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)
+            try encoded.write(to: LocalPaths.state, options: [.atomic, .completeFileProtection])
+        } catch {
+            let originalError = error
+            let durable: Data?
+            do { durable = try GatewayRestoreIO().readFile(RestoreTransaction.stateFile) }
+            catch { lockRestore(); throw RestoreTransactionError.blocked }
+            if durable != encoded { throw originalError }
+        }
+        state = next
+    }
+
+    /// Commit the inference-only network policy without changing in-flight snapshots.
+    func commitNetworkPolicy(_ policy: GatewayNetworkPolicy) throws {
+        guard !persistenceBlocked, !restoreRecoveryBlocked else { throw RestoreTransactionError.blocked }
+        try policy.validate(ownPort: UInt16(clamping: state.gateway.port))
+        var next = state
+        next.gateway.networkPolicy = policy.mode == .direct ? nil : policy
         let encoded = try JSONEncoder.allIn.encode(next)
         do {
             try FileManager.default.createDirectory(at: LocalPaths.support, withIntermediateDirectories: true)

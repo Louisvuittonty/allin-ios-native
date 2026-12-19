@@ -223,6 +223,11 @@ struct SettingsView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Section("密钥与网络") {
+                NavigationLink {
+                    GatewayNetworkEditorView(store: store)
+                } label: {
+                    Label("推理网络出口", systemImage: "network")
+                }
                 Button("重新生成网关密钥", systemImage: "key.horizontal") { confirmRotate = true }
                 Text("生成新密钥会立即使旧客户端凭据失效。供应商 API Key 与网关密钥分开存储。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -295,6 +300,8 @@ struct SettingsView: View {
         guard let port = Int(portText), (1024...65535).contains(port) else {
             portMessage = "端口必须是 1024–65535 之间的整数。"; return
         }
+        do { try (store.state.gateway.networkPolicy ?? GatewayNetworkPolicy()).validate(ownPort: UInt16(port)) }
+        catch { portMessage = "网关端口不能与当前代理端口相同。"; return }
         store.setPort(port); portText = String(port)
     }
 }

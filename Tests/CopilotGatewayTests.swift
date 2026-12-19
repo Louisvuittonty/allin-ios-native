@@ -158,7 +158,7 @@ final class CopilotGatewayTests: XCTestCase {
                              inference: CopilotGatewayInferenceStub,
                              usage: @escaping (UsageRecord) async -> Void = { _ in },
                              injectCopilotDispatcher: Bool = true,
-                             transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) async throws -> (GatewayHTTPServer, UInt16) {
+                             transportFactory: @escaping GatewayTransportFactory = { GatewayTransport(networkPolicy: $0) }) async throws -> (GatewayHTTPServer, UInt16) {
         let ready = CopilotGatewayReady()
         let dispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)?
         if injectCopilotDispatcher {
@@ -363,7 +363,7 @@ final class CopilotGatewayTests: XCTestCase {
             headers: UpstreamHeaders(status: 200, contentType: "text/event-stream"), chunks: fragmented(expected))
         let inference = CopilotGatewayInferenceStub(.reply(try response()))
         let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference,
-            injectCopilotDispatcher: false, transportFactory: { transport })
+            injectCopilotDispatcher: false, transportFactory: { _ in transport })
         defer { server.stop() }
         let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
         let (received, rawResponse) = try await session.data(for: responsesRequest(port, stream: true))
@@ -397,7 +397,7 @@ final class CopilotGatewayTests: XCTestCase {
         let inference = CopilotGatewayInferenceStub(.reply(try response()))
         let usage = CopilotGatewayUsageStub()
         let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference,
-            usage: { await usage.append($0) }, injectCopilotDispatcher: false, transportFactory: { transport })
+            usage: { await usage.append($0) }, injectCopilotDispatcher: false, transportFactory: { _ in transport })
         defer { server.stop() }
         let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
         do { _ = try await session.data(for: responsesRequest(port, model: "group/\(groupID)", stream: true)) }

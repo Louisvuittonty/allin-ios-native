@@ -13,10 +13,13 @@ protocol GatewayTransporting: AnyObject, Sendable {
     func cancel()
 }
 
+typealias GatewayTransportFactory = @Sendable (GatewayNetworkPolicy) -> GatewayTransporting
+
 /// A bounded pull mailbox. The URLSession task stays suspended while the consumer sends a chunk.
 /// Already queued delegate callbacks are bounded too; overflow aborts instead of growing memory.
 final class GatewayTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable, GatewayTransporting {
     static let maximumBufferedBytes = 256 * 1024
+    private let networkPolicy: GatewayNetworkPolicy
     private let lock = NSLock()
     private var session: URLSession?
     private var task: URLSessionDataTask?
@@ -29,8 +32,22 @@ final class GatewayTransport: NSObject, URLSessionDataDelegate, @unchecked Senda
     private var suspended = false
     private var started = false
 
+    init(networkPolicy: GatewayNetworkPolicy = GatewayNetworkPolicy()) {
+        self.networkPolicy = networkPolicy
+    }
+
     func open(_ request: URLRequest) async throws -> UpstreamHeaders {
-        try await withTaskCancellationHandler(operation: {
+        // Validate before creating a task or registering a continuation. Never throw while locked.
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil; config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.httpMaximumConnectionsPerHost = 1
+        config.httpShouldUsePipelining = false
+        config.timeoutIntervalForRequest = request.timeoutInterval
+        config.timeoutIntervalForResource = request.timeoutInterval
+        try networkPolicy.apply(to: config, for: request.url)
+        return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
@@ -38,16 +55,6 @@ final class GatewayTransport: NSObject, URLSessionDataDelegate, @unchecked Senda
                     lock.unlock(); continuation.resume(throwing: CancellationError()); return
                 }
                 started = true; headerWaiter = continuation
-                let config = URLSessionConfiguration.ephemeral
-                config.urlCache = nil; config.requestCachePolicy = .reloadIgnoringLocalCacheData
-                config.httpCookieStorage = nil; config.httpShouldSetCookies = false
-                config.urlCredentialStorage = nil
-                config.connectionProxyDictionary = ["HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
-                                                   "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0]
-                config.httpMaximumConnectionsPerHost = 1
-                config.httpShouldUsePipelining = false
-                config.timeoutIntervalForRequest = request.timeoutInterval
-                config.timeoutIntervalForResource = request.timeoutInterval
                 let queue = OperationQueue(); queue.name = "allin.gateway.upstream"; queue.maxConcurrentOperationCount = 1
                 let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
                 // A one-shot body stream cannot be silently recreated for an authentication

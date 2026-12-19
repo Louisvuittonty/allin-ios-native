@@ -23,7 +23,7 @@ final class GatewayHTTPServer {
          usage: @escaping (UsageRecord) async -> Void, status: @escaping (Bool, String?) -> Void,
          copilotTokens: CopilotTokenBroker = .shared,
          copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil,
-         transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) throws {
+         transportFactory: @escaping GatewayTransportFactory = { GatewayTransport(networkPolicy: $0) }) throws {
         listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
         self.configuration = configuration; self.usage = usage; self.status = status
         self.router = GatewayRouter(copilotTokens: copilotTokens, copilotDispatcher: copilotDispatcher,
@@ -265,11 +265,11 @@ actor GatewayRouter {
     private var sessionAffinity = SessionAffinityStore()
     private let copilotTokens: CopilotTokenBroker
     private let copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)?
-    private let transportFactory: @Sendable () -> GatewayTransporting
+    private let transportFactory: GatewayTransportFactory
 
     init(copilotTokens: CopilotTokenBroker = .shared,
          copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil,
-         transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) {
+         transportFactory: @escaping GatewayTransportFactory = { GatewayTransport(networkPolicy: $0) }) {
         self.copilotTokens = copilotTokens; self.copilotDispatcher = copilotDispatcher
         self.transportFactory = transportFactory
     }
@@ -493,6 +493,8 @@ actor GatewayRouter {
                            port: UInt16, cors: [String: String], writer: GatewayResponseWriter,
                            record: @escaping (UsageRecord) async -> Void,
                            currentConfiguration: (() async -> GatewayRuntimeConfig?)?) async throws {
+        let networkPolicy = config.state.gateway.networkPolicy ?? GatewayNetworkPolicy()
+        try networkPolicy.validate(ownPort: port)
         let middleware = try SystemPromptMiddleware.apply(request.body, protocolKind: inbound, config: config.state.gateway)
         let parameters = try ParameterOverrideMiddleware.apply(middleware.body, protocolKind: inbound, config: config.state.gateway)
         let preBudgetDocument = try GatewayJSONDocument(parameters.body)
@@ -512,7 +514,8 @@ actor GatewayRouter {
         }
         let affinityConfiguration = sessionAffinity.observeConfiguration(enabled: config.state.gateway.sessionAffinityEnabled,
             providers: config.state.providers, groups: config.state.groups, systemPrompt: config.state.gateway.systemPrompt,
-            parameterOverrides: config.state.gateway.parameterOverrides, wordGuard: config.state.gateway.wordGuard)
+            parameterOverrides: config.state.gateway.parameterOverrides, wordGuard: config.state.gateway.wordGuard,
+            networkPolicy: config.state.gateway.networkPolicy)
         let affinityKey = config.state.gateway.sessionAffinityEnabled
             ? sessionAffinity.key(headers: request.headers, body: document.object, protocolKind: inbound, model: model) : nil
         var preferredTarget = sessionAffinity.target(for: affinityKey, now: ProcessInfo.processInfo.systemUptime)
@@ -657,7 +660,7 @@ actor GatewayRouter {
                         inbound: inbound, outbound: outbound, privacy: privacy, cors: responseHeaders, writer: writer)
                 } else {
                     outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
-                        privacy: privacy, cors: responseHeaders, writer: writer,
+                        privacy: privacy, cors: responseHeaders, writer: writer, networkPolicy: networkPolicy,
                         copilotResponses: candidate.provider.serviceKind == .githubCopilot && outbound == .responses)
                 }
                 if candidate.provider.serviceKind == .githubCopilot, outcome.status == 401 {
@@ -827,8 +830,8 @@ actor GatewayRouter {
 
     private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
                          privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter,
-                         copilotResponses: Bool = false) async throws -> Outcome {
-        let transport = transportFactory()
+                         networkPolicy: GatewayNetworkPolicy, copilotResponses: Bool = false) async throws -> Outcome {
+        let transport = transportFactory(networkPolicy)
         defer { transport.cancel() }
         let upstreamStarted = Date()
         var firstByteMs: Int?
