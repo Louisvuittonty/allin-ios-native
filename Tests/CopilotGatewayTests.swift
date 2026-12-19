@@ -160,8 +160,12 @@ final class CopilotGatewayTests: XCTestCase {
                              injectCopilotDispatcher: Bool = true,
                              transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) async throws -> (GatewayHTTPServer, UInt16) {
         let ready = CopilotGatewayReady()
-        let dispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = injectCopilotDispatcher
-            ? { request in try await inference.send(request) } : nil
+        let dispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)?
+        if injectCopilotDispatcher {
+            dispatcher = { request in try await inference.send(request) }
+        } else {
+            dispatcher = nil
+        }
         let server = try GatewayHTTPServer(port: 0, configuration: { await config() }, usage: usage,
             status: { running, _ in if running { ready.expectation.fulfill() } }, copilotTokens: broker,
             copilotDispatcher: dispatcher, transportFactory: transportFactory)
