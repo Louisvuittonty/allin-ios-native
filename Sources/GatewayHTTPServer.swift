@@ -22,10 +22,12 @@ final class GatewayHTTPServer {
     init(port: UInt16, configuration: @escaping () async -> GatewayRuntimeConfig?,
          usage: @escaping (UsageRecord) async -> Void, status: @escaping (Bool, String?) -> Void,
          copilotTokens: CopilotTokenBroker = .shared,
-         copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil) throws {
+         copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil,
+         transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) throws {
         listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
         self.configuration = configuration; self.usage = usage; self.status = status
-        self.router = GatewayRouter(copilotTokens: copilotTokens, copilotDispatcher: copilotDispatcher)
+        self.router = GatewayRouter(copilotTokens: copilotTokens, copilotDispatcher: copilotDispatcher,
+                                   transportFactory: transportFactory)
         queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -263,10 +265,13 @@ actor GatewayRouter {
     private var sessionAffinity = SessionAffinityStore()
     private let copilotTokens: CopilotTokenBroker
     private let copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)?
+    private let transportFactory: @Sendable () -> GatewayTransporting
 
     init(copilotTokens: CopilotTokenBroker = .shared,
-         copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil) {
+         copilotDispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = nil,
+         transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) {
         self.copilotTokens = copilotTokens; self.copilotDispatcher = copilotDispatcher
+        self.transportFactory = transportFactory
     }
 
     private func rateWindowKey(_ provider: Provider, _ account: ProviderAccount) -> AccountRateWindowKey {
@@ -817,7 +822,7 @@ actor GatewayRouter {
     private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
                          privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter,
                          copilotResponses: Bool = false) async throws -> Outcome {
-        let transport = GatewayTransport()
+        let transport = transportFactory()
         defer { transport.cancel() }
         let upstreamStarted = Date()
         var firstByteMs: Int?

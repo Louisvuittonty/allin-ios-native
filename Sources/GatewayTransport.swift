@@ -1,13 +1,21 @@
 import Foundation
 
-struct UpstreamHeaders {
+struct UpstreamHeaders: Sendable {
     let status: Int
     let contentType: String
 }
 
+/// Pull-based upstream transport. Production uses GatewayTransport; tests may inject
+/// a deterministic bounded source without changing the router's streaming loop.
+protocol GatewayTransporting: AnyObject, Sendable {
+    func open(_ request: URLRequest) async throws -> UpstreamHeaders
+    func next() async throws -> Data?
+    func cancel()
+}
+
 /// A bounded pull mailbox. The URLSession task stays suspended while the consumer sends a chunk.
 /// Already queued delegate callbacks are bounded too; overflow aborts instead of growing memory.
-final class GatewayTransport: NSObject, URLSessionDataDelegate {
+final class GatewayTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable, GatewayTransporting {
     static let maximumBufferedBytes = 256 * 1024
     private let lock = NSLock()
     private var session: URLSession?

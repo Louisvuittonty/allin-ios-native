@@ -52,6 +52,25 @@ private actor CopilotGatewayInferenceStub {
     }
 }
 
+private final class CopilotGatewayTransportStub: @unchecked Sendable, GatewayTransporting {
+    let headers: UpstreamHeaders
+    let chunks: [Data]
+    private var index = 0
+    private(set) var request: URLRequest?
+    private(set) var cancelled = false
+    init(headers: UpstreamHeaders, chunks: [Data]) { self.headers = headers; self.chunks = chunks }
+    func open(_ request: URLRequest) async throws -> UpstreamHeaders {
+        self.request = request
+        return headers
+    }
+    func next() async throws -> Data? {
+        guard index < chunks.count else { return nil }
+        defer { index += 1 }
+        return chunks[index]
+    }
+    func cancel() { cancelled = true }
+}
+
 private actor CopilotGatewayUsageStub {
     private(set) var records: [UsageRecord] = []
     func append(_ record: UsageRecord) { records.append(record) }
@@ -137,11 +156,15 @@ final class CopilotGatewayTests: XCTestCase {
     private func startServer(config: @escaping () async -> GatewayRuntimeConfig,
                              broker: CopilotTokenBroker,
                              inference: CopilotGatewayInferenceStub,
-                             usage: @escaping (UsageRecord) async -> Void = { _ in }) async throws -> (GatewayHTTPServer, UInt16) {
+                             usage: @escaping (UsageRecord) async -> Void = { _ in },
+                             injectCopilotDispatcher: Bool = true,
+                             transportFactory: @escaping @Sendable () -> GatewayTransporting = { GatewayTransport() }) async throws -> (GatewayHTTPServer, UInt16) {
         let ready = CopilotGatewayReady()
+        let dispatcher: (@Sendable (URLRequest) async throws -> CopilotDispatchReply)? = injectCopilotDispatcher
+            ? { request in try await inference.send(request) } : nil
         let server = try GatewayHTTPServer(port: 0, configuration: { await config() }, usage: usage,
             status: { running, _ in if running { ready.expectation.fulfill() } }, copilotTokens: broker,
-            copilotDispatcher: { request in try await inference.send(request) })
+            copilotDispatcher: dispatcher, transportFactory: transportFactory)
         try server.start()
         await fulfillment(of: [ready.expectation], timeout: 3)
         return (server, try XCTUnwrap(server.boundPort))
@@ -313,6 +336,73 @@ final class CopilotGatewayTests: XCTestCase {
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(object["stream"] as? Bool, true)
         XCTAssertEqual(object["store"] as? Bool, false)
+    }
+
+    private func fragmented(_ data: Data) -> [Data] {
+        var result: [Data] = []; var offset = 0
+        let sizes = [1, 2, 7, 3, 19, 5, 41]
+        var index = 0
+        while offset < data.count {
+            let end = min(data.count, offset + sizes[index % sizes.count])
+            result.append(data.subdata(in: offset..<end)); offset = end; index += 1
+        }
+        return result
+    }
+
+    func testProductionCopilotResponsesSSELoopPreservesBytesAcrossChunks() async throws {
+        let (config, _) = try setup()
+        let auth = try apiStub()
+        let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
+        let expected = Data(String(decoding: try responsesStream(), as: UTF8.self)
+            .replacingOccurrences(of: "\n", with: "\r\n").utf8)
+        let transport = CopilotGatewayTransportStub(
+            headers: UpstreamHeaders(status: 200, contentType: "text/event-stream"), chunks: fragmented(expected))
+        let inference = CopilotGatewayInferenceStub(.reply(try response()))
+        let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference,
+            injectCopilotDispatcher: false, transportFactory: { transport })
+        defer { server.stop() }
+        let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+        let (received, rawResponse) = try await session.data(for: responsesRequest(port, stream: true))
+        XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).statusCode, 200)
+        XCTAssertEqual(received, expected, "Production GatewayTransport loop must preserve every SSE byte")
+        let upstream = try XCTUnwrap(transport.request)
+        XCTAssertEqual(upstream.url?.path, "/responses")
+        XCTAssertEqual(upstream.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+        let inferenceRequests = await inference.requests
+        XCTAssertTrue(inferenceRequests.isEmpty)
+    }
+
+    func testProductionCopilotResponsesTruncatedSSEIsUnknownAndNeverFallsBack() async throws {
+        let (base, _) = try setup()
+        let loopback = try LoopbackUpstream(mode: .json); try await loopback.start(); defer { loopback.stop() }
+        var generic = Provider(id: "generic", name: "Generic Responses", endpoint: "http://127.0.0.1:\(loopback.port)/v1",
+            models: ["model-b"], accounts: [ProviderAccount(id: "generic-account", name: "generic", secretRef: "generic-secret")])
+        generic.enabled = true; generic.protocolKind = .responses
+        var state = base.state; state.providers.append(generic)
+        let groupID = "copilot-production-truncated"
+        state.groups = [RouteGroup(id: groupID, name: "Copilot first", strategy: .failover, members: [
+            RouteMember(providerID: "copilot", model: "model-a"), RouteMember(providerID: "generic", model: "model-b")
+        ])]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: base.gatewayKey,
+            secrets: ["copilot-secret": base.secrets["copilot-secret"]!, "generic-secret": "ordinary-api-key-fixture"])
+        let auth = try apiStub()
+        let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
+        let expected = try responsesStream(status: nil)
+        let transport = CopilotGatewayTransportStub(
+            headers: UpstreamHeaders(status: 200, contentType: "text/event-stream"), chunks: fragmented(expected))
+        let inference = CopilotGatewayInferenceStub(.reply(try response()))
+        let usage = CopilotGatewayUsageStub()
+        let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference,
+            usage: { await usage.append($0) }, injectCopilotDispatcher: false, transportFactory: { transport })
+        defer { server.stop() }
+        let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+        do { _ = try await session.data(for: responsesRequest(port, model: "group/\(groupID)", stream: true)) }
+        catch { /* The production loop closes a started chunked response on unknown EOF. */ }
+        XCTAssertEqual(loopback.requestCount, 0, "Production unknown SSE outcome must not replay to fallback")
+        let records = await usage.records
+        XCTAssertEqual(records.last?.executionState, .unknownAfterDispatch)
+        XCTAssertEqual(records.last?.streamCompleted, false)
+        XCTAssertNil(records.last?.responseTerminal)
     }
 
     func testIncompleteAndFailedCopilotResponsesSSEAreTerminalAndNeverFallBack() async throws {
