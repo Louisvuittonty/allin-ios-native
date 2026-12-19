@@ -55,7 +55,6 @@ struct WordGuardEditorView: View {
             Section {
                 Button("保存") { save() }
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .disabled(store.persistenceBlocked || store.restoreRecoveryBlocked)
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             }
             Section("安全边界") {
