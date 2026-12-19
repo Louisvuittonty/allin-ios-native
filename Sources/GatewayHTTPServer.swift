@@ -542,6 +542,9 @@ actor GatewayRouter {
             }
             throw GatewayFailure(404, "model not found or no usable account")
         }
+        guard !(streaming && candidates.contains(where: { $0.provider.serviceKind == .githubCopilot && inbound == .responses })) else {
+            throw GatewayFailure(422, "Copilot Responses streaming is not supported by this native text-only integration")
+        }
         var privacy = PrivacySession(settings: config.state.privacy)
         let redacted: [String: Any]
         do { redacted = try privacy.redactRequest(document.object) }
@@ -574,24 +577,40 @@ actor GatewayRouter {
             }
             let outbound: GatewayProtocol
             let urlRequest: URLRequest
+            let copilotResponses = candidate.provider.serviceKind == .githubCopilot && inbound == .responses
             do {
-                outbound = try GatewayProtocol.provider(candidate.provider.protocolKind)
+                // The stored Copilot protocol stays pinned to its Chat default. Select the native
+                // wire format from this request, not from a model-name prefix or mutable URL.
+                if copilotResponses { outbound = .responses }
+                else { outbound = try GatewayProtocol.provider(candidate.provider.protocolKind) }
                 var body = redacted
                 body["model"] = candidate.model
                 var strippedSessionFields = false
-                if affinityKey != nil {
+                // Validate all Responses fields, including state IDs, rather than silently stripping them.
+                if affinityKey != nil && !copilotResponses {
                     let sanitized = SessionAffinityStore.removingSessionIdentifiers(from: body)
                     body = sanitized.body
                     strippedSessionFields = sanitized.changed
                 }
                 let converted = try ProtocolBridge.request(body, from: inbound, to: outbound)
-                let data = inbound == outbound && privacy.hitCount == 0 && !strippedSessionFields ? try document.replacingModel(candidate.model) :
+                var data = inbound == outbound && privacy.hitCount == 0 && !strippedSessionFields ? try document.replacingModel(candidate.model) :
                     try JSONSerialization.data(withJSONObject: converted, options: [.sortedKeys])
-                guard data.count <= HTTPParser.hardBodyLimit else { throw GatewayFailure(413, "outbound request exceeds limit") }
                 var inferenceSecret = secret
                 if candidate.provider.serviceKind == .githubCopilot {
-                    guard inbound == .chat, outbound == .chat else { throw GatewayFailure(422, "Copilot currently requires native Chat ingress") }
-                    try CopilotRequestPolicy.validate(data)
+                    guard inbound == outbound else { throw GatewayFailure(422, "Copilot requires a native text protocol") }
+                    if copilotResponses {
+                        data = try CopilotResponsesPolicy.prepare(data, streaming: streaming,
+                            maximumBytes: config.state.gateway.maxRequestBytes)
+                        if config.state.gateway.maxContextTokens > 0 {
+                            data = try ContextBudget.apply(data, protocolKind: .responses, config: config.state.gateway).body
+                            // The budgeter may rewrite native fields; revalidate and reapply the byte ceiling.
+                            data = try CopilotResponsesPolicy.prepare(data, streaming: streaming,
+                                maximumBytes: config.state.gateway.maxRequestBytes)
+                        }
+                    } else {
+                        try CopilotRequestPolicy.validate(data)
+                    }
+                    guard data.count <= HTTPParser.hardBodyLimit else { throw GatewayFailure(413, "outbound request exceeds limit") }
                     authorizationHasYielded = true
                     let authorization: Result<CopilotAccess, Error>
                     do { authorization = .success(try await copilotTokens.access(for: secret)) }
@@ -603,7 +622,7 @@ actor GatewayRouter {
                 }
                 urlRequest = try GatewayOutboundPolicy.request(provider: candidate.provider, secret: inferenceSecret, protocolKind: outbound,
                     body: data, streaming: streaming, incomingHeaders: request.headers, ownPort: port,
-                    timeout: config.state.gateway.timeoutSeconds)
+                    timeout: config.state.gateway.timeoutSeconds, routedModel: candidate.model)
             } catch {
                 if error is CancellationError { throw CancellationError() }
                 if let failure = error as? GatewayFailure, failure.status == 409 { throw failure }
@@ -774,6 +793,7 @@ actor GatewayRouter {
               (try? JSONSerialization.jsonObject(with: reply.body)) != nil else {
             throw GatewayFailure(502, "Copilot returned an unsupported JSON response")
         }
+        if outbound == .responses { _ = try CopilotResponsesPolicy.terminal(reply.body) }
         var body = reply.body
         if privacy.hitCount > 0 { body = try privacy.restoreJSON(body) }
         body = try ProtocolBridge.response(body, from: outbound, to: inbound)
@@ -822,6 +842,7 @@ actor GatewayRouter {
             collected.append(chunk)
         }
         guard (try? JSONSerialization.jsonObject(with: collected)) != nil else { throw GatewayFailure(502, "invalid upstream JSON") }
+        if outbound == .responses { _ = try CopilotResponsesPolicy.terminal(collected) }
         if privacy.hitCount > 0 { collected = try privacy.restoreJSON(collected) }
         collected = try ProtocolBridge.response(collected, from: outbound, to: inbound)
         try await writer.head(status: headers.status, type: "application/json; charset=utf-8", headers: cors, length: collected.count)
@@ -849,13 +870,25 @@ struct GatewayOutboundPolicy {
 
     static func request(provider: Provider, secret: String, protocolKind: GatewayProtocol, body: Data,
                         streaming: Bool, incomingHeaders: [String: String], ownPort: UInt16,
-                        timeout: Int) throws -> URLRequest {
+                        timeout: Int, routedModel: String? = nil) throws -> URLRequest {
         guard provider.hasValidServiceConfiguration, ProviderCredentialPolicy.validAPIKey(secret) else {
             throw GatewayFailure(422, "invalid dedicated service credential or endpoint configuration")
         }
+        var payload = body
         if provider.serviceKind == .githubCopilot {
-            guard protocolKind == .chat else { throw GatewayFailure(422, "Copilot currently supports native Chat only") }
-            try CopilotRequestPolicy.validate(body)
+            switch protocolKind {
+            case .chat:
+                try CopilotRequestPolicy.validate(body)
+            case .responses:
+                payload = try CopilotResponsesPolicy.prepare(body, streaming: streaming)
+            case .messages:
+                throw GatewayFailure(422, "Copilot does not support Messages ingress")
+            }
+            let json = try GatewayJSONDocument(payload).object
+            guard let model = json["model"] as? String, !model.isEmpty,
+                  routedModel == nil || routedModel == model else {
+                throw GatewayFailure(422, "Copilot request model does not match the selected provider route")
+            }
         }
         guard let components = URLComponents(string: provider.endpoint),
               let scheme = components.scheme?.lowercased(), let host = components.host?.lowercased(),
@@ -880,7 +913,7 @@ struct GatewayOutboundPolicy {
         target.path = "/" + (parts + [String(protocolKind.suffix.dropFirst())]).joined(separator: "/")
         guard let url = target.url else { throw GatewayFailure(422, "invalid provider endpoint URL") }
         var request = URLRequest(url: url, timeoutInterval: TimeInterval(max(5, min(600, timeout))))
-        request.httpMethod = "POST"; request.httpBody = body
+        request.httpMethod = "POST"; request.httpBody = payload
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(streaming ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -894,8 +927,13 @@ struct GatewayOutboundPolicy {
             }
         } else { request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization") }
         try validateDefaultHeaders(provider.defaultHeaders)
-        for (name, value) in provider.defaultHeaders { request.setValue(value, forHTTPHeaderField: name) }
-        if provider.serviceKind == .githubCopilot { try CopilotRequestPolicy.decorate(&request, data: body) }
+        for (name, value) in provider.defaultHeaders {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if provider.serviceKind == .githubCopilot {
+            if protocolKind == .responses { try CopilotResponsesPolicy.decorate(&request, data: body) }
+            else { try CopilotRequestPolicy.decorate(&request, data: body) }
+        }
         return request
     }
 }

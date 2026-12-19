@@ -484,10 +484,58 @@ final class CopilotIntegrationTests: XCTestCase {
                                "/user", CIFixture.exchangePath])
     }
 
+    func testNativeResponsesOutboundUsesPinnedResponsesEndpointAndBoundToken() throws {
+        let provider = ciProvider()
+        let body = try JSONSerialization.data(withJSONObject: ["model": "model-a", "input": "offline text"])
+        let request = try outbound(provider, secret: CIFixture.access, body: body, kind: .responses, routedModel: "model-a")
+        XCTAssertEqual(request.url?.absoluteString, "https://api.githubcopilot.com/responses")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + CIFixture.access)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/json")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "User-Agent"), "GitHubCopilotChat/0.68.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Editor-Version"), "vscode/1.140.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Editor-Plugin-Version"), "copilot-chat/0.68.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Copilot-Integration-Id"), "vscode-chat")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Openai-Intent"), "conversation-edits")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Initiator"), "user")
+        let sent = try XCTUnwrap(request.httpBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: sent) as? [String: Any])
+        XCTAssertEqual(object["model"] as? String, "model-a")
+        XCTAssertEqual(object["input"] as? String, "offline text")
+        XCTAssertEqual(object["store"] as? Bool, false)
+        XCTAssertNil(object["messages"])
+        XCTAssertNil(request.value(forHTTPHeaderField: "Copilot-Vision-Request"))
+    }
+
+    func testResponsesRouteModelMustMatchResolvedProviderModel() throws {
+        let body = try JSONSerialization.data(withJSONObject: ["model": "model-a", "input": "offline text"])
+        XCTAssertThrowsError(try outbound(ciProvider(), secret: CIFixture.access, body: body,
+            kind: .responses, routedModel: "model-b"))
+        var changed = ciProvider(); changed.defaultHeaders = ["X-Unsafe": "blocked"]
+        XCTAssertThrowsError(try outbound(changed, secret: CIFixture.access, body: body, kind: .responses, routedModel: "model-a"))
+        XCTAssertThrowsError(try outbound(ciProvider(), secret: CIFixture.access,
+            body: try JSONSerialization.data(withJSONObject: ["model": "model-a", "input": "offline text", "stream": true]),
+            kind: .responses, routedModel: "model-a"))
+    }
+
+    func testCopilotResponsesNativeTextPolicyRejectsToolsImagesStateAndReasoning() throws {
+        for key in ["tools", "tool_choice", "parallel_tool_calls", "previous_response_id", "conversation",
+                    "include", "reasoning", "store"] {
+            var object: [String: Any] = ["model": "model-a", "input": "offline"]
+            object[key] = key == "store" ? true as Any : NSNull()
+            let data = try JSONSerialization.data(withJSONObject: object)
+            XCTAssertThrowsError(try CopilotResponsesPolicy.prepare(data, streaming: false), "Must reject \(key)")
+        }
+        let image = try JSONSerialization.data(withJSONObject: ["model": "model-a", "input": [["role": "user",
+            "content": [["type": "input_image", "image_url": "data:image/png;base64,AAAA"]]]]])
+        XCTAssertThrowsError(try CopilotResponsesPolicy.prepare(image, streaming: false))
+    }
+
     private func outbound(_ provider: Provider, secret: String, body: Data, kind: GatewayProtocol = .chat,
-                          incoming: [String: String] = [:]) throws -> URLRequest {
+                          incoming: [String: String] = [:], routedModel: String? = nil) throws -> URLRequest {
         try GatewayOutboundPolicy.request(provider: provider, secret: secret, protocolKind: kind, body: body,
-                                          streaming: false, incomingHeaders: incoming, ownPort: 18765, timeout: 15)
+                                          streaming: false, incomingHeaders: incoming, ownPort: 18765, timeout: 15,
+                                          routedModel: routedModel)
     }
 
     private func assertAuthFailure(_ expected: CopilotAuthError,

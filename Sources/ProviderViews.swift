@@ -285,9 +285,9 @@ struct ProviderEditorView: View {
             }
             Section("认证集成") {
                 if provider.serviceKind == .githubCopilot {
-                    Label("GitHub 设备授权 · 原生文本 Chat 实验适配", systemImage: "checkmark.shield")
+                    Label("GitHub 设备授权 · 文本 Chat/SSE 与无状态 Responses 子集", systemImage: "checkmark.shield")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Text("端点和协议头已固定。请从账户设置重新授权；工具、媒体、Responses 和真实额度同步暂不支持。")
+                    Text("原生 Responses 仅限非流式、无状态文本；不支持工具、图片、状态 ID、opaque 推理或 Responses 流式。")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Label("此供应商只支持 API Key。除独立 Copilot 设备授权入口外，其他专用授权尚未实现。", systemImage: "info.circle")

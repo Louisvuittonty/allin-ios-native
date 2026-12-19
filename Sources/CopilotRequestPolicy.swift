@@ -1,6 +1,6 @@
 import Foundation
 
-/// First dedicated adapter is intentionally native text Chat only; no opaque/tool/media emulation.
+/// Strict Chat-only policy. Native Responses has a separate request/response contract.
 enum CopilotRequestPolicy {
     static func validate(_ data: Data) throws {
         let body = try GatewayJSONDocument(data).object
@@ -32,6 +32,6 @@ enum CopilotRequestPolicy {
     }
 
     private static func unsupported() -> GatewayFailure {
-        GatewayFailure(422, "Copilot adapter currently supports native text Chat only; tools, media and stateful Responses are unavailable")
+        GatewayFailure(422, "Copilot Chat supports plain-text messages only; tools, media and stateful Chat fields are unavailable")
     }
 }
