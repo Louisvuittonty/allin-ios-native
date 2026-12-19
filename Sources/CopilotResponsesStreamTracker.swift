@@ -168,7 +168,7 @@ struct CopilotResponsesStreamTracker {
     private func validMessage(_ item: [String: Any], allowIncomplete: Bool) -> Bool {
         guard Set(item.keys).isSubset(of: ["id", "type", "status", "role", "phase", "content"]),
               item["type"] as? String == "message", item["role"] as? String == "assistant",
-              item["phase"] == nil || ["final", "commentary"].contains(item["phase"] as? String ?? ""),
+              item["phase"] == nil || ["final_answer", "commentary"].contains(item["phase"] as? String ?? ""),
               let status = item["status"] as? String,
               status == "in_progress" || status == "completed" || (allowIncomplete && status == "incomplete"),
               let content = item["content"] as? [[String: Any]] else { return false }

@@ -135,7 +135,7 @@ enum CopilotResponsesPolicy {
         var hasContent = false
         for item in output {
             guard Set(item.keys).isSubset(of: ["id", "type", "status", "role", "phase", "content"]),
-                  item["phase"] == nil || ["final", "commentary"].contains(item["phase"] as? String ?? ""),
+                  item["phase"] == nil || ["final_answer", "commentary"].contains(item["phase"] as? String ?? ""),
                   item["type"] as? String == "message", item["role"] as? String == "assistant",
                   item["tool_calls"] == nil, item["reasoning_opaque"] == nil, item["encrypted_content"] == nil,
                   let parts = item["content"] as? [[String: Any]] else { throw invalidReply }

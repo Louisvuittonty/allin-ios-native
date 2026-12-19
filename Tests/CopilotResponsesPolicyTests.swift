@@ -201,6 +201,20 @@ final class CopilotResponsesPolicyTests: XCTestCase {
         }
     }
 
+    func testResponsesStreamTrackerAcceptsStandardFinalAnswerPhase() throws {
+        var root: [String: Any] = ["status": "completed", "output": [[
+            "id": "msg-final", "type": "message", "role": "assistant", "status": "completed",
+            "phase": "final_answer", "content": [["type": "output_text", "text": "ok"]]
+        ]]]
+        XCTAssertEqual(try Policy.terminal(JSONSerialization.data(withJSONObject: root)), .completed)
+        let frame = try event("response.completed", ["response": root])
+        var tracker = CopilotResponsesStreamTracker(); tracker.consume(frame)
+        XCTAssertTrue(tracker.completed)
+        root["output"] = [["type": "message", "role": "assistant", "status": "completed",
+            "phase": "final", "content": [["type": "output_text", "text": "ok"]]]]
+        XCTAssertThrowsError(try Policy.terminal(JSONSerialization.data(withJSONObject: root)), "Legacy phase spelling must fail closed")
+    }
+
     func testTerminalAcceptsCompletedTextAndIncompleteEmptyOutput() throws {
         let completed = #"{"status":"completed","error":null,"output":[\#(message)]}"#
         let incomplete = #"{"status":"incomplete","output":[]}"#
