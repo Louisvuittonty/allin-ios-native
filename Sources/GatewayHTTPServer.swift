@@ -542,8 +542,12 @@ actor GatewayRouter {
             }
             throw GatewayFailure(404, "model not found or no usable account")
         }
-        guard !(streaming && candidates.contains(where: { $0.provider.serviceKind == .githubCopilot && inbound == .responses })) else {
-            throw GatewayFailure(422, "Copilot Responses streaming is not supported by this native text-only integration")
+        // Streaming support belongs to a particular upstream, not the entire route group.
+        if inbound == .responses && streaming {
+            candidates.removeAll { $0.provider.serviceKind == .githubCopilot }
+            guard !candidates.isEmpty else {
+                throw GatewayFailure(422, "Copilot Responses streaming is not supported by this native text-only integration")
+            }
         }
         var privacy = PrivacySession(settings: config.state.privacy)
         let redacted: [String: Any]
@@ -842,7 +846,6 @@ actor GatewayRouter {
             collected.append(chunk)
         }
         guard (try? JSONSerialization.jsonObject(with: collected)) != nil else { throw GatewayFailure(502, "invalid upstream JSON") }
-        if outbound == .responses { _ = try CopilotResponsesPolicy.terminal(collected) }
         if privacy.hitCount > 0 { collected = try privacy.restoreJSON(collected) }
         collected = try ProtocolBridge.response(collected, from: outbound, to: inbound)
         try await writer.head(status: headers.status, type: "application/json; charset=utf-8", headers: cors, length: collected.count)

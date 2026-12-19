@@ -129,13 +129,14 @@ final class CopilotGatewayTests: XCTestCase {
     }
 
     private func responsesRequest(_ port: UInt16, model: String = "copilot/model-a", input: Any = "offline plain text",
-                                  stream: Bool? = nil) throws -> URLRequest {
+                                  stream: Bool? = nil, extra: [String: Any] = [:]) throws -> URLRequest {
         var request = URLRequest(url: try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/v1/responses")), timeoutInterval: 8)
         request.httpMethod = "POST"
         request.setValue("Bearer offline-gateway-key", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body: [String: Any] = ["model": model, "input": input]
         if let stream { body["stream"] = stream }
+        extra.forEach { body[$0.key] = $0.value }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         return request
     }
@@ -202,6 +203,35 @@ final class CopilotGatewayTests: XCTestCase {
         XCTAssertEqual(sentObject["input"] as? String, "offline plain text")
         XCTAssertEqual(sentObject["store"] as? Bool, false)
         XCTAssertNil(sentObject["messages"])
+    }
+
+    func testUnsupportedCopilotToolRequestFallsBackBeforeDispatchToNativeResponsesProvider() async throws {
+        let (base, _) = try setup()
+        let loopback = try LoopbackUpstream(mode: .json); try await loopback.start(); defer { loopback.stop() }
+        var generic = Provider(id: "generic", name: "Generic Responses", endpoint: "http://127.0.0.1:\(loopback.port)/v1",
+            models: ["model-b"], accounts: [ProviderAccount(id: "generic-account", name: "generic", secretRef: "generic-secret")])
+        generic.enabled = true; generic.protocolKind = .responses
+        var state = base.state; state.providers.append(generic)
+        let groupID = "copilot-tool-rejected-first"
+        state.groups = [RouteGroup(id: groupID, name: "Copilot first", strategy: .failover, members: [
+            RouteMember(providerID: "copilot", model: "model-a"), RouteMember(providerID: "generic", model: "model-b")
+        ])]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: base.gatewayKey,
+            secrets: ["copilot-secret": base.secrets["copilot-secret"]!, "generic-secret": "ordinary-api-key-fixture"])
+        let auth = try apiStub()
+        let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
+        let inference = CopilotGatewayInferenceStub(.reply(try response()))
+        let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference)
+        defer { server.stop() }
+
+        let (_, rawResponse) = try await URLSession(configuration: .ephemeral).data(for: responsesRequest(port,
+            model: "group/\(groupID)", extra: ["tools": [["type": "function", "name": "offline"]]]))
+        XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).statusCode, 200)
+        let authCalls = await auth.requests
+        let inferenceCalls = await inference.requests
+        XCTAssertTrue(authCalls.isEmpty, "Unsupported Copilot tools are rejected before token exchange")
+        XCTAssertTrue(inferenceCalls.isEmpty, "Copilot candidate must not receive an unsupported tool request")
+        XCTAssertEqual(loopback.requestCount, 1, "Safe pre-dispatch rejection may continue to generic Responses")
     }
 
     func testCopilotResponsesIncompleteIsReturnedWithoutRetry() async throws {
