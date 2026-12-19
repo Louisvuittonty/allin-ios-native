@@ -263,6 +263,20 @@ enum UsageResponsePhase: String, Codable {
     }
 }
 
+enum UsageResponseTerminal: String, Codable {
+    case completed
+    case incomplete
+    case failed
+
+    var displayName: String {
+        switch self {
+        case .completed: return "已完成"
+        case .incomplete: return "未完成"
+        case .failed: return "失败"
+        }
+    }
+}
+
 enum UsageFailureKind: String, Codable {
     case authorization
     case rateLimit
@@ -305,6 +319,7 @@ struct UsageRecord: Codable, Identifiable {
     var accountID: String? = nil
     var accountCredentialRef: String? = nil
     var tokenUsageObserved: Bool? = nil
+    /// Protocol transport completeness only; not a claim that generation succeeded.
     var streamCompleted: Bool? = nil
     var timeToFirstByteMs: Int? = nil
     /// Safe, bounded facts only; no payload, provider error text, or identity data.
@@ -314,7 +329,23 @@ struct UsageRecord: Codable, Identifiable {
     /// An application fact only; never the configured prompt text. Nil denotes legacy records.
     var systemPromptApplied: Bool? = nil
     var parameterOverrideApplied: Bool? = nil
+    /// Responses API generation terminal; nil preserves legacy/non-Responses records.
+    var responseTerminal: UsageResponseTerminal? = nil
     var hasValidDiagnosticFacts: Bool {
+        if let responseTerminal {
+            // Terminals are currently recorded only for fully transported Responses SSE.
+            guard executionState == .responseObserved,
+                  responsePhase == .responseCompleted,
+                  (200..<300).contains(statusCode), streamCompleted == true else { return false }
+            switch responseTerminal {
+            case .completed, .incomplete:
+                return failureKind == nil
+            case .failed:
+                // HTTP 2xx only describes the SSE transport; Responses terminal owns outcome.
+                return failureKind == .upstreamServerError
+            }
+        }
+        // Preserve the legacy/non-terminal diagnostic constraints unchanged.
         switch (executionState, responsePhase, failureKind) {
         case (nil, nil, nil):
             return true // legacy usage rows
@@ -360,8 +391,11 @@ struct PersistentState: Codable {
            let accountIndex = providers[providerIndex].accounts.firstIndex(where: {
                $0.id == accountID && $0.secretRef == credentialRef
            }) {
+            // A known Responses `failed` terminal is a semantic upstream failure despite HTTP 2xx.
+            // Keep record.statusCode untouched; synthesize 502 only for account-health aggregation.
+            let healthStatus = record.responseTerminal == .failed ? 502 : record.statusCode
             providers[providerIndex].accounts[accountIndex].recordAttempt(
-                status: record.statusCode, credentialRef: credentialRef, at: record.time)
+                status: healthStatus, credentialRef: credentialRef, at: record.time)
         }
         usage.append(record.ledgerSafe)
         if usage.count > 20_000 { usage.removeFirst(usage.count - 20_000) }

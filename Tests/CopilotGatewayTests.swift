@@ -105,6 +105,35 @@ final class CopilotGatewayTests: XCTestCase {
         return value
     }
 
+    private func responsesStream(status: String? = "completed") throws -> Data {
+        func frame(_ type: String, _ values: [String: Any]) throws -> Data {
+            var object = values; object["type"] = type
+            let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+            return Data(("event: \(type)\ndata: " + String(decoding: data, as: UTF8.self) + "\n\n").utf8)
+        }
+        var stream = Data()
+        stream.append(Data(": keepalive\n\n".utf8))
+        stream.append(try frame("response.created", ["sequence_number": 0, "response": [
+            "id": "r-stream", "object": "response", "status": "in_progress", "store": false, "output": []]]))
+        if status == "completed" {
+            let item: [String: Any] = ["id": "msg-stream", "type": "message", "role": "assistant", "status": "completed",
+                "content": [["type": "output_text", "text": "offline streamed text", "annotations": [Any]()]]]
+            stream.append(try frame("response.output_item.added", ["sequence_number": 1, "output_index": 0,
+                "item": ["id": "msg-stream", "type": "message", "role": "assistant", "status": "in_progress", "content": [Any]()]]))
+            stream.append(try frame("response.output_text.delta", ["sequence_number": 2, "item_id": "msg-stream", "output_index": 0,
+                "content_index": 0, "delta": "offline streamed text"]))
+            stream.append(try frame("response.completed", ["sequence_number": 3, "response": ["id": "r-stream", "object": "response",
+                "status": "completed", "output": [item]]]))
+        } else if status == "incomplete" {
+            stream.append(try frame("response.incomplete", ["sequence_number": 1, "response": ["id": "r-stream",
+                "object": "response", "status": "incomplete", "output": []]]))
+        } else if status == "failed" {
+            stream.append(try frame("response.failed", ["sequence_number": 1, "response": ["id": "r-stream", "object": "response",
+                "status": "failed", "error": ["code": "server_error", "message": "offline fixture"]]]))
+        }
+        return stream
+    }
+
     private func startServer(config: @escaping () async -> GatewayRuntimeConfig,
                              broker: CopilotTokenBroker,
                              inference: CopilotGatewayInferenceStub,
@@ -262,7 +291,100 @@ final class CopilotGatewayTests: XCTestCase {
         XCTAssertEqual(loopback.requestCount, 0, "Incomplete is a terminal response, not a reason to replay")
     }
 
-    func testUnsupportedCopilotResponsesIsRejectedBeforeTokenExchangeOrInference() async throws {
+    func testNativeCopilotResponsesSSEPreservesBytesAndRequiresNativeTerminal() async throws {
+        let (config, _) = try setup()
+        let auth = try apiStub()
+        let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
+        let expected = try responsesStream()
+        let inference = CopilotGatewayInferenceStub(.reply(CopilotDispatchReply(status: 200,
+            contentType: "text/event-stream; charset=utf-8", body: expected)))
+        let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference)
+        defer { server.stop() }
+        let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+        let (received, rawResponse) = try await session.data(for: responsesRequest(port, stream: true))
+        XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).statusCode, 200)
+        XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).value(forHTTPHeaderField: "Content-Type"), "text/event-stream")
+        XCTAssertEqual(received, expected, "Native Responses SSE bytes must be preserved")
+        let requests = await inference.requests
+        let upstream = try XCTUnwrap(requests.first)
+        XCTAssertEqual(upstream.url?.absoluteString, "https://api.githubcopilot.com/responses")
+        XCTAssertEqual(upstream.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+        let body = try XCTUnwrap(upstream.httpBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["stream"] as? Bool, true)
+        XCTAssertEqual(object["store"] as? Bool, false)
+    }
+
+    func testIncompleteAndFailedCopilotResponsesSSEAreTerminalAndNeverFallBack() async throws {
+        try await assertCopilotResponsesSSETerminal("incomplete")
+        try await assertCopilotResponsesSSETerminal("failed")
+    }
+
+    private func assertCopilotResponsesSSETerminal(_ terminal: String) async throws {
+        let (base, _) = try setup()
+        let loopback = try LoopbackUpstream(mode: .json); try await loopback.start(); defer { loopback.stop() }
+        var generic = Provider(id: "generic", name: "Generic Responses", endpoint: "http://127.0.0.1:\(loopback.port)/v1",
+            models: ["model-b"], accounts: [ProviderAccount(id: "generic-account", name: "generic", secretRef: "generic-secret")])
+        generic.enabled = true; generic.protocolKind = .responses
+        var state = base.state; state.providers.append(generic)
+        let groupID = "copilot-incomplete-stream"
+        state.groups = [RouteGroup(id: groupID, name: "Copilot first", strategy: .failover, members: [
+            RouteMember(providerID: "copilot", model: "model-a"), RouteMember(providerID: "generic", model: "model-b")
+        ])]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: base.gatewayKey,
+            secrets: ["copilot-secret": base.secrets["copilot-secret"]!, "generic-secret": "ordinary-api-key-fixture"])
+        let auth = try apiStub()
+        let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
+        let inference = CopilotGatewayInferenceStub(.reply(CopilotDispatchReply(status: 200,
+            contentType: "text/event-stream", body: try responsesStream(status: terminal))))
+        let usage = CopilotGatewayUsageStub()
+        let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference,
+            usage: { await usage.append($0) })
+        defer { server.stop() }
+        let session = URLSession(configuration: .ephemeral); defer { session.invalidateAndCancel() }
+        let (_, rawResponse) = try await session.data(for: responsesRequest(port, model: "group/\(groupID)", stream: true))
+        XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).statusCode, 200)
+        XCTAssertEqual(loopback.requestCount, 0, "A valid \(terminal) terminal is not a replay permission")
+        let inferenceRequests = await inference.requests
+        XCTAssertEqual(inferenceRequests.count, 1)
+        let records = await usage.records
+        XCTAssertEqual(records.last?.responseTerminal, UsageResponseTerminal(rawValue: terminal))
+        let expectedFailure: UsageFailureKind? = terminal == "failed" ? .upstreamServerError : nil
+        XCTAssertEqual(records.last?.failureKind, expectedFailure)
+        XCTAssertTrue(records.last?.hasValidDiagnosticFacts == true)
+    }
+
+    func testTruncatedCopilotResponsesSSEIsUnknownAndNeverFallsBack() async throws {
+        let (base, _) = try setup()
+        let loopback = try LoopbackUpstream(mode: .json); try await loopback.start(); defer { loopback.stop() }
+        var generic = Provider(id: "generic", name: "Generic Responses", endpoint: "http://127.0.0.1:\(loopback.port)/v1",
+            models: ["model-b"], accounts: [ProviderAccount(id: "generic-account", name: "generic", secretRef: "generic-secret")])
+        generic.enabled = true; generic.protocolKind = .responses
+        var state = base.state; state.providers.append(generic)
+        let groupID = "copilot-truncated-stream"
+        state.groups = [RouteGroup(id: groupID, name: "Copilot first", strategy: .failover, members: [
+            RouteMember(providerID: "copilot", model: "model-a"), RouteMember(providerID: "generic", model: "model-b")
+        ])]
+        let config = GatewayRuntimeConfig(state: state, gatewayKey: base.gatewayKey,
+            secrets: ["copilot-secret": base.secrets["copilot-secret"]!, "generic-secret": "ordinary-api-key-fixture"])
+        let auth = try apiStub()
+        let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
+        let inference = CopilotGatewayInferenceStub(.reply(CopilotDispatchReply(status: 200,
+            contentType: "text/event-stream", body: try responsesStream(status: nil))))
+        let usage = CopilotGatewayUsageStub()
+        let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference,
+            usage: { await usage.append($0) })
+        defer { server.stop() }
+        let (_, rawResponse) = try await URLSession(configuration: .ephemeral).data(for:
+            responsesRequest(port, model: "group/\(groupID)", stream: true))
+        XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).statusCode, 502)
+        XCTAssertEqual(loopback.requestCount, 0, "An unknown streamed outcome must not dispatch to fallback")
+        let records = await usage.records
+        XCTAssertEqual(records.last?.executionState, .unknownAfterDispatch)
+        XCTAssertEqual(records.last?.streamCompleted, false)
+    }
+
+    func testStatefulCopilotResponsesStreamingRejectedBeforeTokenExchange() async throws {
         let (config, _) = try setup()
         let auth = CopilotGatewayAPIStub(reply: CopilotHTTPReply(status: 200, contentType: "application/json", body: Data("{}".utf8)))
         let broker = CopilotTokenBroker(api: CopilotAPI(send: { try await auth.send($0, limit: $1) }))
@@ -270,7 +392,7 @@ final class CopilotGatewayTests: XCTestCase {
         let (server, port) = try await startServer(config: { config }, broker: broker, inference: inference)
         defer { server.stop() }
         let (_, rawResponse) = try await URLSession(configuration: .ephemeral).data(for:
-            responsesRequest(port, stream: true))
+            responsesRequest(port, stream: true, extra: ["previous_response_id": "stateful"]))
         XCTAssertEqual(try XCTUnwrap(rawResponse as? HTTPURLResponse).statusCode, 422)
         let authCalls = await auth.requests
         let inferenceCalls = await inference.requests

@@ -105,6 +105,7 @@ final class ModelTests: XCTestCase {
         XCTAssertNil(decoded.failureKind)
         XCTAssertNil(decoded.systemPromptApplied)
         XCTAssertNil(decoded.parameterOverrideApplied)
+        XCTAssertNil(decoded.responseTerminal, "Legacy rows must not infer a Responses terminal from HTTP 200")
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(401), .authorization)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(403), .authorization)
         XCTAssertEqual(UsageFailureKind.classifyHTTPStatus(429), .rateLimit)

@@ -720,7 +720,7 @@ final class GatewayStore: ObservableObject {
     func exportCSV() -> URL? { exportCSV(records: state.usage) }
 
     func exportCSV(records: [UsageRecord]) -> URL? {
-        let rows = ["time,provider,model,status,input_tokens,output_tokens,duration_ms,attempt,token_usage_observed,ttft_ms,stream_completed,execution_state,response_phase,failure_kind,system_prompt_applied,parameter_override_applied,note"] + records.map {
+        let rows = ["time,provider,model,status,input_tokens,output_tokens,duration_ms,attempt,token_usage_observed,ttft_ms,stream_completed,execution_state,response_phase,failure_kind,system_prompt_applied,parameter_override_applied,note,response_terminal"] + records.map {
             let date = ISO8601DateFormatter().string(from: $0.time)
             let attempt = $0.attemptNumber.map { String($0) } ?? ""
             let observed = $0.tokenUsageObserved.map { $0 ? "true" : "false" } ?? ""
@@ -731,7 +731,8 @@ final class GatewayStore: ObservableObject {
             let failure = $0.failureKind?.rawValue ?? ""
             let promptApplied = $0.systemPromptApplied.map { $0 ? "true" : "false" } ?? ""
             let parametersApplied = $0.parameterOverrideApplied.map { $0 ? "true" : "false" } ?? ""
-            return [date, $0.provider, $0.model, "\($0.statusCode)", "\($0.inputTokens)", "\($0.outputTokens)", "\($0.durationMs)", attempt, observed, ttft, stream, execution, phase, failure, promptApplied, parametersApplied, $0.note]
+            let responseTerminal = $0.responseTerminal?.rawValue ?? ""
+            return [date, $0.provider, $0.model, "\($0.statusCode)", "\($0.inputTokens)", "\($0.outputTokens)", "\($0.durationMs)", attempt, observed, ttft, stream, execution, phase, failure, promptApplied, parametersApplied, $0.note, responseTerminal]
                 .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"" }.joined(separator: ",")
         }
         let url = LocalPaths.support.appendingPathComponent("allin-usage-\(UUID().uuidString).csv")

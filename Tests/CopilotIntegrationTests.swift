@@ -513,9 +513,10 @@ final class CopilotIntegrationTests: XCTestCase {
             kind: .responses, routedModel: "model-b"))
         var changed = ciProvider(); changed.defaultHeaders = ["X-Unsafe": "blocked"]
         XCTAssertThrowsError(try outbound(changed, secret: CIFixture.access, body: body, kind: .responses, routedModel: "model-a"))
-        XCTAssertThrowsError(try outbound(ciProvider(), secret: CIFixture.access,
+        let streaming = try outbound(ciProvider(), secret: CIFixture.access,
             body: try JSONSerialization.data(withJSONObject: ["model": "model-a", "input": "offline text", "stream": true]),
-            kind: .responses, routedModel: "model-a"))
+            kind: .responses, streaming: true, routedModel: "model-a")
+        XCTAssertEqual(streaming.value(forHTTPHeaderField: "Accept"), "text/event-stream")
     }
 
     func testCopilotResponsesNativeTextPolicyRejectsToolsImagesStateAndReasoning() throws {
@@ -532,9 +533,9 @@ final class CopilotIntegrationTests: XCTestCase {
     }
 
     private func outbound(_ provider: Provider, secret: String, body: Data, kind: GatewayProtocol = .chat,
-                          incoming: [String: String] = [:], routedModel: String? = nil) throws -> URLRequest {
+                          incoming: [String: String] = [:], streaming: Bool = false, routedModel: String? = nil) throws -> URLRequest {
         try GatewayOutboundPolicy.request(provider: provider, secret: secret, protocolKind: kind, body: body,
-                                          streaming: false, incomingHeaders: incoming, ownPort: 18765, timeout: 15,
+                                          streaming: streaming, incomingHeaders: incoming, ownPort: 18765, timeout: 15,
                                           routedModel: routedModel)
     }
 

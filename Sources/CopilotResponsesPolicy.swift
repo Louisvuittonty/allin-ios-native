@@ -8,7 +8,7 @@ enum CopilotResponsesPolicy {
     private static let fields: Set<String> = [
         "model", "input", "instructions", "stream", "store", "max_output_tokens", "temperature", "top_p"
     ]
-    private static let unsupported = GatewayFailure(422, "Copilot Responses requires non-streaming, stateless text input")
+    private static let unsupported = GatewayFailure(422, "Copilot Responses supports bounded plain text only; stateful fields are unavailable")
     private static let invalidReply = GatewayFailure(502, "invalid or unsupported Copilot Responses result")
     private static let tooLarge = GatewayFailure(413, "Copilot Responses request exceeds the body limit")
 
@@ -16,11 +16,11 @@ enum CopilotResponsesPolicy {
     static func prepare(_ data: Data, streaming: Bool, maximumBytes: Int = HTTPParser.hardBodyLimit) throws -> Data {
         let limit = min(maximumBytes, HTTPParser.hardBodyLimit)
         guard data.count <= limit else { throw tooLarge }
-        guard !streaming else { throw unsupported }
         let body = try GatewayJSONDocument(data).object
+        let bodyStreams = ProtocolBridge.boolean(body["stream"])
         guard Set(body.keys).isSubset(of: fields),
               let model = body["model"] as? String, hasText(model),
-              body["stream"] == nil || ProtocolBridge.boolean(body["stream"]) == false,
+              (body["stream"] == nil ? !streaming : bodyStreams == streaming),
               body["store"] == nil || ProtocolBridge.boolean(body["store"]) == false,
               body["instructions"] == nil || body["instructions"] is String,
               validInput(body["input"]) else { throw unsupported }
@@ -72,6 +72,53 @@ enum CopilotResponsesPolicy {
         return hasUser
     }
 
+    /// Responses implementations echo neutral defaults even for a stateless text request.
+    /// Accept only the explicitly reviewed neutral shapes, never executable or reusable state.
+    static func validEnvelope(_ root: [String: Any]) -> Bool {
+        let allowed: Set<String> = ["id", "object", "created_at", "completed_at", "status", "error", "incomplete_details",
+            "instructions", "max_output_tokens", "model", "output", "store", "temperature", "top_p", "usage",
+            "previous_response_id", "conversation", "reasoning", "tools", "tool_choice", "parallel_tool_calls",
+            "background", "metadata", "text", "truncation", "service_tier", "user"]
+        guard Set(root.keys).isSubset(of: allowed),
+              root["object"] == nil || root["object"] as? String == "response",
+              root["store"] == nil || ProtocolBridge.boolean(root["store"]) == false,
+              root["background"] == nil || root["background"] is NSNull || ProtocolBridge.boolean(root["background"]) == false else { return false }
+        for key in ["previous_response_id", "conversation", "reasoning", "user"] {
+            if let value = root[key], !(value is NSNull) { return false }
+        }
+        if let tools = root["tools"], !(tools is NSNull) {
+            guard let list = tools as? [Any], list.isEmpty else { return false }
+        }
+        if let choice = root["tool_choice"], !(choice is NSNull) {
+            guard ["auto", "none"].contains(choice as? String ?? "") else { return false }
+        }
+        if let parallel = root["parallel_tool_calls"], !(parallel is NSNull), ProtocolBridge.boolean(parallel) == nil { return false }
+        if let metadata = root["metadata"], !(metadata is NSNull) {
+            guard let object = metadata as? [String: Any], object.isEmpty else { return false }
+        }
+        if let instructions = root["instructions"], !(instructions is NSNull), !(instructions is String) { return false }
+        if let truncation = root["truncation"], !(truncation is NSNull), !["auto", "disabled"].contains(truncation as? String ?? "") { return false }
+        if let tier = root["service_tier"], !(tier is NSNull), !["auto", "default", "flex", "scale", "priority"].contains(tier as? String ?? "") { return false }
+        if let raw = root["text"], !(raw is NSNull) {
+            guard let text = raw as? [String: Any], Set(text.keys).isSubset(of: ["format", "verbosity"]) else { return false }
+            if let rawFormat = text["format"] {
+                guard let format = rawFormat as? [String: Any], Set(format.keys) == ["type"], format["type"] as? String == "text" else { return false }
+            }
+            if let verbosity = text["verbosity"], !["low", "medium", "high"].contains(verbosity as? String ?? "") { return false }
+        }
+        return true
+    }
+
+    static func validTextPart(_ part: [String: Any]) -> Bool {
+        if part["type"] as? String == "refusal" {
+            return Set(part.keys) == ["type", "refusal"] && part["refusal"] is String
+        }
+        return Set(part.keys).isSubset(of: ["type", "text", "annotations", "logprobs"]) &&
+            part["type"] as? String == "output_text" && part["text"] is String &&
+            (part["annotations"] == nil || (part["annotations"] as? [Any])?.isEmpty == true) &&
+            (part["logprobs"] == nil || (part["logprobs"] as? [Any])?.isEmpty == true)
+    }
+
     /// A complete JSON document can represent an explicitly incomplete generation. Neither
     /// that terminal state nor a malformed result grants permission to dispatch a second POST.
     static func terminal(_ data: Data) throws -> Terminal {
@@ -79,20 +126,12 @@ enum CopilotResponsesPolicy {
         var scanner = GatewayJSONScanner(bytes: Array(data))
         do { try scanner.value(depth: 0) } catch { throw invalidReply }
         scanner.whitespace()
-        let allowedRoot: Set<String> = ["id", "object", "created_at", "status", "error", "incomplete_details",
-            "instructions", "max_output_tokens", "model", "output", "store", "temperature", "top_p", "usage"]
         guard scanner.index == data.count,
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              Set(root.keys).isSubset(of: allowedRoot),
-              root["object"] == nil || root["object"] as? String == "response",
+              validEnvelope(root),
               let status = root["status"] as? String, let terminal = Terminal(rawValue: status),
               root["error"] == nil || root["error"] is NSNull,
-              root["store"] == nil || ProtocolBridge.boolean(root["store"]) == false,
-              root["previous_response_id"] == nil || root["previous_response_id"] is NSNull,
-              root["conversation"] == nil || root["conversation"] is NSNull,
-                  root["reasoning_opaque"] == nil, root["encrypted_content"] == nil,
-                  !root.keys.contains(where: { ["tools", "tool_calls", "function_call", "output_text", "refusal"].contains($0) }),
-                  let output = root["output"] as? [[String: Any]] else { throw invalidReply }
+              let output = root["output"] as? [[String: Any]] else { throw invalidReply }
         var hasContent = false
         for item in output {
             guard Set(item.keys).isSubset(of: ["id", "type", "status", "role", "phase", "content"]),
@@ -105,11 +144,7 @@ enum CopilotResponsesPolicy {
                       state == "completed" || (terminal == .incomplete && state == "incomplete") else { throw invalidReply }
             }
             for part in parts {
-                guard let kind = part["type"] as? String,
-                      (kind == "output_text" && Set(part.keys).isSubset(of: ["type", "text", "annotations"]) &&
-                          Set(part.keys).isSuperset(of: ["type", "text"]) && part["text"] is String &&
-                          (part["annotations"] == nil || (part["annotations"] as? [Any])?.isEmpty == true)) ||
-                      (kind == "refusal" && Set(part.keys) == ["type", "refusal"] && part["refusal"] is String) else { throw invalidReply }
+                guard validTextPart(part) else { throw invalidReply }
                 hasContent = true
             }
         }

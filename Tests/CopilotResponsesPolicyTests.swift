@@ -60,6 +60,16 @@ final class CopilotResponsesPolicyTests: XCTestCase {
         }
     }
 
+    func testAcceptsBoundedResponsesStreamingAndInjectsStoreFalse() throws {
+        let raw = Data(#"{"model":"m","input":"hi","stream":true}"#.utf8)
+        let prepared = try Policy.prepare(raw, streaming: true)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: prepared) as? [String: Any])
+        XCTAssertEqual(object["stream"] as? Bool, true)
+        XCTAssertEqual(object["store"] as? Bool, false)
+        XCTAssertThrowsError(try Policy.prepare(Data(#"{"model":"m","input":"hi"}"#.utf8), streaming: true))
+        XCTAssertThrowsError(try Policy.prepare(Data(#"{"model":"m","input":"hi","stream":false}"#.utf8), streaming: true))
+    }
+
     func testRejectsStreamingStorageAndUnsupportedFields() {
         let body = Data(#"{"model":"m","input":"hi","stream":false}"#.utf8)
         XCTAssertThrowsError(try Policy.prepare(body, streaming: true))
@@ -109,6 +119,86 @@ final class CopilotResponsesPolicyTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "X-Initiator"), "agent")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Copilot-Integration-Id"), "vscode-chat")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Openai-Intent"), "conversation-edits")
+    }
+
+    private func event(_ type: String, _ fields: [String: Any] = [:]) throws -> Data {
+        var object = fields
+        object["type"] = type
+        let json = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return Data(("event: \(type)\ndata: " + String(decoding: json, as: UTF8.self) + "\n\n").utf8)
+    }
+
+    func testResponsesStreamTrackerValidatesTextEventsAcrossArbitraryChunks() throws {
+        let finalMessage: [String: Any] = ["id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+            "content": [["type": "output_text", "text": "hello", "annotations": []]]]
+        let events = [
+            try event("response.created", ["sequence_number": 0, "response": ["id": "r1", "object": "response", "status": "in_progress", "store": false, "output": []]]),
+            try event("response.output_item.added", ["sequence_number": 1, "output_index": 0,
+                "item": ["id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []]]),
+            try event("response.content_part.added", ["sequence_number": 2, "item_id": "msg_1", "output_index": 0,
+                "content_index": 0, "part": ["type": "output_text", "text": "", "annotations": []]]),
+            try event("response.output_text.delta", ["sequence_number": 3, "item_id": "msg_1", "output_index": 0,
+                "content_index": 0, "delta": "hel"]),
+            try event("response.output_text.delta", ["sequence_number": 4, "item_id": "msg_1", "output_index": 0,
+                "content_index": 0, "delta": "lo"]),
+            try event("response.completed", ["sequence_number": 5, "response": ["id": "r1", "object": "response",
+                "status": "completed", "output": [finalMessage]]])
+        ]
+        var tracker = CopilotResponsesStreamTracker()
+        let stream = events.reduce(into: Data()) { $0.append($1) }
+        for byte in stream { tracker.consume(Data([byte])) }
+        XCTAssertEqual(tracker.terminal, .completed)
+        XCTAssertTrue(tracker.completed)
+    }
+
+    func testResponsesStreamTrackerTreatsIncompleteAndFailedAsTerminals() throws {
+        let incomplete = try event("response.incomplete", ["sequence_number": 1,
+            "response": ["id": "r2", "status": "incomplete", "output": []]])
+        var tracker = CopilotResponsesStreamTracker(); tracker.consume(incomplete)
+        XCTAssertEqual(tracker.terminal, .incomplete)
+        XCTAssertTrue(tracker.completed)
+
+        let failed = try event("response.failed", ["sequence_number": 1,
+            "response": ["id": "r3", "status": "failed", "error": ["code": "server_error", "message": "offline"]]])
+        tracker = CopilotResponsesStreamTracker(); tracker.consume(failed)
+        XCTAssertEqual(tracker.terminal, .failed)
+        XCTAssertTrue(tracker.completed)
+    }
+
+    func testResponsesStreamTrackerRejectsMissingTerminalToolStateAndPostTerminalData() throws {
+        var tracker = CopilotResponsesStreamTracker()
+        tracker.consume(try event("response.created", ["sequence_number": 0,
+            "response": ["id": "r", "status": "in_progress", "output": []]]))
+        XCTAssertFalse(tracker.completed, "Nonterminal events must not complete the stream")
+
+        tracker = CopilotResponsesStreamTracker()
+        tracker.consume(try event("response.output_item.added", ["sequence_number": 1, "output_index": 0,
+            "item": ["id": "fc", "type": "function_call", "status": "in_progress", "name": "x", "arguments": "{}"]]))
+        XCTAssertFalse(tracker.completed, "Tool output is outside the text-only subset")
+
+        let final = try event("response.completed", ["sequence_number": 2, "response": ["status": "completed", "output": [[
+            "type": "message", "role": "assistant", "status": "completed", "content": [["type": "output_text", "text": "ok"]]]]]])
+        tracker = CopilotResponsesStreamTracker(); tracker.consume(final); XCTAssertTrue(tracker.completed)
+        tracker.consume(Data("data: [DONE]\n\n".utf8))
+        XCTAssertFalse(tracker.completed, "Responses cannot append Chat [DONE] after terminal")
+    }
+
+    func testResponsesStreamRejectsAmbiguousJSONAndInvalidEventsEvenBeforeAValidTerminal() throws {
+        let end = try event("response.incomplete", ["sequence_number": 2, "response": ["status": "incomplete", "output": []]])
+        let invalid: [String] = [
+            "event: response.created\n\n",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\",\"sta\\u0074us\":\"in_progress\"}}\n\n",
+            "event: response.created\ndata: {\"type\":\"response.in_progress\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"},}\n\n",
+            "data: [DONE]\n\n"
+        ]
+        for raw in invalid {
+            var tracker = CopilotResponsesStreamTracker()
+            tracker.consume(Data(raw.utf8)); tracker.consume(end)
+            XCTAssertTrue(tracker.invalid, raw)
+            XCTAssertFalse(tracker.completed, raw)
+        }
     }
 
     func testTerminalAcceptsCompletedTextAndIncompleteEmptyOutput() throws {

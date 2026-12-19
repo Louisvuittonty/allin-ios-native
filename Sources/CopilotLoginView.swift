@@ -17,7 +17,7 @@ struct CopilotLoginView: View {
     var body: some View {
         Form {
             Section("GitHub Copilot · 设备授权") {
-                Text("实验性专用适配：仅对原生 Responses、非流式、无状态的纯文本请求开放；工具、图片、Responses 流式和 opaque 推理状态仍不支持。Chat 文本/SSE 维持现有路径。")
+                Text("实验性专用适配：原生 Responses 仅接受无状态纯文本，SSE 必须带合法终态事件；工具、图片、状态 ID 和 opaque 推理仍不支持。Chat 文本/SSE 保持现有路径。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Text("授权后保存长期 GitHub 凭据到系统钥匙串；短期 Copilot 访问令牌仅在进程内缓存并按过期时间更新。取消或关闭此页会丢弃本次未保存授权。")
                     .font(.footnote).foregroundStyle(.secondary)

@@ -35,8 +35,12 @@ struct UsageRecordDiagnosticLabels: View {
                 Text("首字节 \(ttft) ms").font(.caption2).foregroundStyle(.secondary)
             }
             if let streamCompleted = row.streamCompleted {
-                Text(streamCompleted ? "流式完成" : "流式中断").font(.caption2)
+                Text(streamCompleted ? "流式协议传输完成（不代表生成成功）" : "流式协议传输中断").font(.caption2)
                     .foregroundStyle(streamCompleted ? .green : .orange)
+            }
+            if let responseTerminal = row.responseTerminal {
+                Text("Responses 终态：\(responseTerminal.displayName)").font(.caption2)
+                    .foregroundStyle(responseTerminal == .completed ? .green : .orange)
             }
             if let executionState = row.executionState {
                 Text(executionState.displayName).font(.caption2)

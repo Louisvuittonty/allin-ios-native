@@ -542,13 +542,6 @@ actor GatewayRouter {
             }
             throw GatewayFailure(404, "model not found or no usable account")
         }
-        // Streaming support belongs to a particular upstream, not the entire route group.
-        if inbound == .responses && streaming {
-            candidates.removeAll { $0.provider.serviceKind == .githubCopilot }
-            guard !candidates.isEmpty else {
-                throw GatewayFailure(422, "Copilot Responses streaming is not supported by this native text-only integration")
-            }
-        }
         var privacy = PrivacySession(settings: config.state.privacy)
         let redacted: [String: Any]
         do { redacted = try privacy.redactRequest(document.object) }
@@ -655,12 +648,17 @@ actor GatewayRouter {
                         inbound: inbound, outbound: outbound, privacy: privacy, cors: responseHeaders, writer: writer)
                 } else {
                     outcome = try await forward(urlRequest, streaming: streaming, inbound: inbound, outbound: outbound,
-                                                privacy: privacy, cors: responseHeaders, writer: writer)
+                        privacy: privacy, cors: responseHeaders, writer: writer,
+                        copilotResponses: candidate.provider.serviceKind == .githubCopilot && outbound == .responses)
                 }
                 if candidate.provider.serviceKind == .githubCopilot, outcome.status == 401 {
                     await copilotTokens.invalidate(secret)
                 }
-                if (200..<300).contains(outcome.status), let affinityKey {
+                if outcome.responseTerminal == .failed {
+                    // A semantic generation failure is not a transport retry permission and
+                    // must not preserve a session's affinity to this target.
+                    sessionAffinity.remove(affinityKey)
+                } else if (200..<300).contains(outcome.status), let affinityKey {
                     if let reservation {
                         sessionAffinity.bind(reservation, target: SessionAffinityTarget(providerID: candidate.provider.id,
                             endpoint: candidate.provider.endpoint, protocolKind: candidate.provider.protocolKind,
@@ -686,6 +684,7 @@ actor GatewayRouter {
                 var notes: [String] = []
                 if streaming { notes.append(outcome.streamCompleted == true ? "native stream protocol completion marker observed" : "stream ended without a recognized protocol completion marker") }
                 else if !Self.tokenUsageObserved(outcome.body) { notes.append("upstream token usage not observed") }
+                if let terminal = outcome.responseTerminal { notes.append("native Responses generation terminal: " + terminal.rawValue) }
                 if index > 0 { notes.append("completed after route candidate \(index + 1)") }
                 if budget.droppedMessages > 0 { notes.append("context guard dropped \(budget.droppedMessages) old messages; estimated input \(budget.inputTokenEstimate) tokens") }
                 await record(UsageRecord(model: model, provider: candidate.provider.name, statusCode: outcome.status,
@@ -696,8 +695,9 @@ actor GatewayRouter {
                     streamCompleted: streaming ? outcome.streamCompleted : nil,
                     timeToFirstByteMs: outcome.timeToFirstByteMs,
                     executionState: .responseObserved, responsePhase: outcome.responsePhase,
-                    failureKind: (200..<300).contains(outcome.status) ? nil : UsageFailureKind.classifyHTTPStatus(outcome.status),
-                    systemPromptApplied: middleware.applied, parameterOverrideApplied: parameters.applied))
+                    failureKind: outcome.responseTerminal == .failed ? .upstreamServerError : ((200..<300).contains(outcome.status) ? nil : UsageFailureKind.classifyHTTPStatus(outcome.status)),
+                    systemPromptApplied: middleware.applied, parameterOverrideApplied: parameters.applied,
+                    responseTerminal: outcome.responseTerminal))
                 if !(200..<300).contains(outcome.status) {
                     let status = (300..<400).contains(outcome.status) ? 502 : outcome.status
                     try await writer.json(["error": ["message": "upstream rejected request", "type": "upstream_error"]], status: status, headers: responseHeaders)
@@ -763,6 +763,7 @@ actor GatewayRouter {
         let timeToFirstByteMs: Int?
         let streamCompleted: Bool?
         let responsePhase: UsageResponsePhase
+        var responseTerminal: UsageResponseTerminal? = nil
     }
     private func forwardCopilot(_ request: URLRequest,
                                 dispatcher: @Sendable (URLRequest) async throws -> CopilotDispatchReply,
@@ -782,14 +783,20 @@ actor GatewayRouter {
             guard type == "text/event-stream", reply.body.count <= HTTPParser.hardBodyLimit else {
                 throw GatewayFailure(502, "Copilot returned an unsupported event stream")
             }
-            var tracker = SSECompletionTracker(protocolKind: outbound)
-            tracker.consume(reply.body)
+            var responseTerminal: UsageResponseTerminal?
+            if outbound == .responses {
+                var tracker = CopilotResponsesStreamTracker(); tracker.consume(reply.body)
+                guard tracker.completed else { throw GatewayFailure(502, "Copilot Responses stream ended without a valid terminal event") }
+                responseTerminal = tracker.terminal.flatMap { UsageResponseTerminal(rawValue: $0.rawValue) }
+            } else {
+                var tracker = SSECompletionTracker(protocolKind: outbound); tracker.consume(reply.body)
+                guard tracker.completed else { throw GatewayFailure(502, "Copilot stream ended without a completion event") }
+            }
             try await writer.head(status: reply.status, type: "text/event-stream", headers: cors, length: nil)
             try await writer.body(reply.body)
-            guard tracker.completed else { throw GatewayFailure(502, "Copilot stream ended without a completion event") }
             try await writer.finish()
             return Outcome(status: reply.status, body: Data(), timeToFirstByteMs: nil,
-                           streamCompleted: true, responsePhase: .responseCompleted)
+                           streamCompleted: true, responsePhase: .responseCompleted, responseTerminal: responseTerminal)
         }
         let type = reply.contentType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard type == "application/json" || (type.hasPrefix("application/") && type.hasSuffix("+json")),
@@ -808,7 +815,8 @@ actor GatewayRouter {
     }
 
     private func forward(_ request: URLRequest, streaming: Bool, inbound: GatewayProtocol, outbound: GatewayProtocol,
-                         privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter) async throws -> Outcome {
+                         privacy: PrivacySession, cors: [String: String], writer: GatewayResponseWriter,
+                         copilotResponses: Bool = false) async throws -> Outcome {
         let transport = GatewayTransport()
         defer { transport.cancel() }
         let upstreamStarted = Date()
@@ -819,22 +827,29 @@ actor GatewayRouter {
                            streamCompleted: nil, responsePhase: .headersObserved)
         }
         if streaming {
-            guard inbound == outbound, privacy.hitCount == 0, headers.contentType == "text/event-stream" else {
+            let responseType = headers.contentType.components(separatedBy: ";")[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard inbound == outbound, privacy.hitCount == 0, responseType == "text/event-stream" else {
                 throw GatewayFailure(502, "upstream did not return a supported native event stream")
             }
-            var tracker = SSECompletionTracker(protocolKind: outbound)
+            var responsesTracker = CopilotResponsesStreamTracker()
+            var standardTracker = SSECompletionTracker(protocolKind: outbound)
             try await writer.head(status: headers.status, type: "text/event-stream", headers: cors, length: nil)
             while let chunk = try await transport.next() {
                 if firstByteMs == nil { firstByteMs = Int(Date().timeIntervalSince(upstreamStarted) * 1000) }
-                tracker.consume(chunk)
+                if copilotResponses {
+                    responsesTracker.consume(chunk)
+                    guard !responsesTracker.invalid else { throw GatewayFailure(502, "invalid Copilot Responses stream event") }
+                } else { standardTracker.consume(chunk) }
                 try await writer.body(chunk)
             }
-            guard tracker.completed else {
+            let streamCompleted = copilotResponses ? responsesTracker.completed : standardTracker.completed
+            guard streamCompleted else {
                 throw GatewayFailure(502, "upstream stream ended without a protocol completion event")
             }
             try await writer.finish()
+            let responseTerminal = copilotResponses ? responsesTracker.terminal.flatMap { UsageResponseTerminal(rawValue: $0.rawValue) } : nil
             return Outcome(status: headers.status, body: Data(), timeToFirstByteMs: firstByteMs,
-                           streamCompleted: true, responsePhase: .responseCompleted)
+                           streamCompleted: true, responsePhase: .responseCompleted, responseTerminal: responseTerminal)
         }
         guard headers.contentType == "application/json" || headers.contentType.hasSuffix("+json") else {
             throw GatewayFailure(502, "upstream did not return JSON")
@@ -846,6 +861,7 @@ actor GatewayRouter {
             collected.append(chunk)
         }
         guard (try? JSONSerialization.jsonObject(with: collected)) != nil else { throw GatewayFailure(502, "invalid upstream JSON") }
+        if copilotResponses { _ = try CopilotResponsesPolicy.terminal(collected) }
         if privacy.hitCount > 0 { collected = try privacy.restoreJSON(collected) }
         collected = try ProtocolBridge.response(collected, from: outbound, to: inbound)
         try await writer.head(status: headers.status, type: "application/json; charset=utf-8", headers: cors, length: collected.count)
